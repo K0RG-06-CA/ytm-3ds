@@ -95,6 +95,8 @@ private:
     C2D_SpriteSheet m_aeroSheet = nullptr;
     C2D_SpriteSheet m_aeroBgSheet = nullptr;
     std::array<float, AudioPlayer::kVisBands> m_eqPeaks{};
+    long m_lastClockMinute = -1;
+    char m_cachedClock[8] = "00:00";
     bool m_initialized = false;
 };
 

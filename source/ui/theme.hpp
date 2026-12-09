@@ -17,21 +17,22 @@ constexpr u32 COLOR_SURFACE_HI   = C2D_Color32(0x1E, 0x1E, 0x1E, 0xFF);
 constexpr u32 COLOR_DIVIDER      = C2D_Color32(0x2A, 0x2A, 0x2A, 0xFF);
 constexpr u32 COLOR_TRACK_BG     = C2D_Color32(0x28, 0x28, 0x28, 0xFF);
 
-// Metro Typography colors
+// Metro Typography colors (high contrast on pure black)
 constexpr u32 COLOR_TEXT_PRIMARY = C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF);
-constexpr u32 COLOR_TEXT_SECOND  = C2D_Color32(0xB8, 0xB8, 0xB8, 0xFF);
-constexpr u32 COLOR_TEXT_MUTED   = C2D_Color32(0x6E, 0x6E, 0x6E, 0xFF);
-constexpr u32 COLOR_TEXT_DIM     = C2D_Color32(0x4A, 0x4A, 0x4A, 0xFF);
+constexpr u32 COLOR_TEXT_SECOND  = C2D_Color32(0xD4, 0xD4, 0xD4, 0xFF);
+constexpr u32 COLOR_TEXT_MUTED   = C2D_Color32(0xA4, 0xA4, 0xA4, 0xFF);
+constexpr u32 COLOR_TEXT_DIM     = C2D_Color32(0x88, 0x88, 0x88, 0xFF);
 
-// Win Vista Typography & Accent tokens
-constexpr u32 AERO_TEXT_PRIMARY  = C2D_Color32(0x13, 0x28, 0x3F, 0xFF); // Dark slate on frosted white
-constexpr u32 AERO_TEXT_SECOND   = C2D_Color32(0x1C, 0x47, 0x70, 0xFF); // Deep azure-slate
-constexpr u32 AERO_TEXT_MUTED    = C2D_Color32(0x49, 0x65, 0x80, 0xFF); // Steel-blue metadata
+// Win Vista Typography & Accent tokens (high contrast on 240p LCD)
+constexpr u32 AERO_TEXT_PRIMARY  = C2D_Color32(0x08, 0x18, 0x28, 0xFF); // Deep ink-navy on frosted white
+constexpr u32 AERO_TEXT_SECOND   = C2D_Color32(0x10, 0x32, 0x52, 0xFF); // Dark azure-slate
+constexpr u32 AERO_TEXT_MUTED    = C2D_Color32(0x2C, 0x46, 0x60, 0xFF); // High-contrast slate metadata
 constexpr u32 AERO_TEXT_GLASS    = C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF); // Crisp white over glass chrome
-constexpr u32 AERO_TEXT_SHADOW   = C2D_Color32(0x03, 0x18, 0x2C, 0xD8); // Glass drop shadow
-constexpr u32 AERO_ACCENT_BLUE   = C2D_Color32(0x0A, 0x4A, 0x85, 0xFF); // Active playing track
-constexpr u32 AERO_ACCENT_GREEN  = C2D_Color32(0x0B, 0x8A, 0x28, 0xFF); // Green ON state
-constexpr u32 AERO_ROW_DIVIDER   = C2D_Color32(0x7D, 0xA2, 0xCE, 0x40); // Subtle row hairline
+constexpr u32 AERO_TEXT_SHADOW   = C2D_Color32(0x00, 0x0C, 0x1A, 0xF0); // Strong glass drop shadow
+constexpr u32 AERO_ACCENT_BLUE   = C2D_Color32(0x06, 0x40, 0x7A, 0xFF); // Active playing track
+constexpr u32 AERO_ACCENT_GREEN  = C2D_Color32(0x08, 0x74, 0x20, 0xFF); // Green ON state
+constexpr u32 AERO_ROW_DIVIDER   = C2D_Color32(0x7D, 0xA2, 0xCE, 0x55); // Subtle row hairline
+constexpr u32 AERO_FROST_BACKING = C2D_Color32(0xF6, 0xFA, 0xFF, 0xE2); // High-readability frosted backing
 
 // Metro accent presets (default: YouTube Music Red)
 constexpr u32 ACCENT_YTM_RED     = C2D_Color32(0xFF, 0x00, 0x33, 0xFF);
@@ -50,14 +51,14 @@ constexpr float TOP_HEIGHT       = 240.0f;
 constexpr float BOT_WIDTH        = 320.0f;
 constexpr float BOT_HEIGHT       = 240.0f;
 
-// Nintendo 3DS System Font (Rodin) scale
-constexpr float FONT_PIVOT       = 0.68f; // Metro pivot header
-constexpr float FONT_TITLE_LG    = 0.56f; // Top screen Now Playing track title
-constexpr float FONT_LYRIC_NOW   = 0.48f; // Active synced lyric line
-constexpr float FONT_ROW_TITLE   = 0.44f; // Track list row title
-constexpr float FONT_SUBTITLE    = 0.39f; // Artist / album / secondary labels
-constexpr float FONT_CAPTION     = 0.35f; // Timestamps, status bar, badges
-constexpr float FONT_MICRO       = 0.32f; // Compact tab labels & micro badges
+// Nintendo 3DS System Font (Rodin) scale (sized for 240p physical LCD legibility)
+constexpr float FONT_PIVOT       = 0.70f; // Metro pivot header
+constexpr float FONT_TITLE_LG    = 0.62f; // Top screen Now Playing track title (~18.6px)
+constexpr float FONT_LYRIC_NOW   = 0.54f; // Active synced lyric line (~16.2px)
+constexpr float FONT_ROW_TITLE   = 0.50f; // Track list row title (~15px)
+constexpr float FONT_SUBTITLE    = 0.45f; // Artist / album / secondary labels (~13.5px)
+constexpr float FONT_CAPTION     = 0.42f; // Timestamps, status bar, badges (~12.6px)
+constexpr float FONT_MICRO       = 0.38f; // Compact tab labels & micro badges (~11.4px)
 
 // Shared & Metro layout metrics
 constexpr float TOP_STATUS_H     = 24.0f;

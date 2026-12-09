@@ -197,12 +197,15 @@ void App::run() {
         touchPosition touch{};
         hidTouchRead(&touch);
 
-        // Detect New 2DS XL / 3DS lid state (0 = closed, 1 = open)
-        u8 shellOpen = 1;
-        if (m_ptmuReady) {
-            PTMU_GetShellState(&shellOpen);
+        // Detect 3DS / 2DS lid state every 10 frames (~6 Hz) to avoid per-frame IPC overhead
+        if (m_ptmuReady && (++m_shellPollCounter >= 10 || m_backlightsOff)) {
+            m_shellPollCounter = 0;
+            u8 shellOpen = 1;
+            if (R_SUCCEEDED(PTMU_GetShellState(&shellOpen))) {
+                m_lidClosed = (shellOpen == 0);
+            }
         }
-        bool lidClosed = (shellOpen == 0);
+        bool lidClosed = m_lidClosed;
 
         // Auto-advance when track finishes naturally
         if (m_player.hasFinished()) {
@@ -299,6 +302,9 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
     // Toggle Top Screen Lyrics / Now Playing (Y)
     if (kDown & KEY_Y) {
         m_showLyrics = !m_showLyrics;
+        if (m_showLyrics) {
+            fetchLyricsIfNeeded();
+        }
     }
 
     // Back out of opened playlist (B)
@@ -322,7 +328,7 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
     if (kDown & KEY_L) prevTrack();
     if (kDown & KEY_R) nextTrack();
 
-    // Pivot Tab Switch (ZL / ZR on New 2DS XL, or D-Pad Left/Right)
+    // Pivot Tab Switch (ZL / ZR on New 3DS / New 2DS XL, or D-Pad Left/Right)
     if (kDown & (KEY_ZL | KEY_DLEFT)) {
         int next = (static_cast<int>(m_activeTab) + static_cast<int>(PivotTab::Count) - 1) %
                    static_cast<int>(PivotTab::Count);
@@ -337,17 +343,40 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
     if (kDown & KEY_CSTICK_LEFT)  m_player.seekRelative(-10.0);
     if (kDown & KEY_CSTICK_RIGHT) m_player.seekRelative(10.0);
 
-    // List Navigation (D-Pad / Circle Pad Up & Down)
+    // List Navigation (D-Pad / Circle Pad Up & Down with smooth key repeat)
     int count = currentListCount();
     bool hasSubHeader = (m_activeTab == PivotTab::Search) ||
                         (m_activeTab == PivotTab::Library && m_inPlaylistDetail);
     int maxVisible = hasSubHeader ? 3 : theme::VISIBLE_ROWS;
-    if ((kDown & (KEY_DUP | KEY_CPAD_UP)) && count > 0) {
-        m_selectedIndex = (m_selectedIndex + count - 1) % count;
-        clampSelection();
+
+    int navStep = 0;
+    bool holdUp   = (kHeld & (KEY_DUP | KEY_CPAD_UP)) != 0;
+    bool holdDown = (kHeld & (KEY_DDOWN | KEY_CPAD_DOWN)) != 0;
+    if (kDown & (KEY_DUP | KEY_CPAD_UP)) {
+        navStep = -1;
+        m_navRepeatDir = -1;
+        m_navRepeatTimer = 14;
+    } else if (kDown & (KEY_DDOWN | KEY_CPAD_DOWN)) {
+        navStep = 1;
+        m_navRepeatDir = 1;
+        m_navRepeatTimer = 14;
+    } else if (holdUp && m_navRepeatDir == -1) {
+        if (--m_navRepeatTimer <= 0) {
+            navStep = -1;
+            m_navRepeatTimer = 4;
+        }
+    } else if (holdDown && m_navRepeatDir == 1) {
+        if (--m_navRepeatTimer <= 0) {
+            navStep = 1;
+            m_navRepeatTimer = 4;
+        }
+    } else {
+        m_navRepeatDir = 0;
+        m_navRepeatTimer = 0;
     }
-    if ((kDown & (KEY_DDOWN | KEY_CPAD_DOWN)) && count > 0) {
-        m_selectedIndex = (m_selectedIndex + 1) % count;
+
+    if (navStep != 0 && count > 0) {
+        m_selectedIndex = (m_selectedIndex + count + navStep) % count;
         clampSelection();
     }
     if (m_selectedIndex < m_scrollOffset) m_scrollOffset = m_selectedIndex;
@@ -473,7 +502,7 @@ void App::switchTab(PivotTab tab) {
     } else if (tab == PivotTab::Library && YtmAuth::isSignedIn() && m_playlists.empty() &&
                !m_settings.offlineOnly && m_wifiConnected) {
         loadLibraryPlaylists();
-    } else if (tab == PivotTab::Settings) {
+    } else if (tab == PivotTab::Settings && m_cacheDirty) {
         refreshCacheSizeLabel();
     }
 }
@@ -500,6 +529,7 @@ void App::activateSelectedItem() {
             case 8: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
             case 9: {
                 int n = SdLibrary::clearCache();
+                m_cacheDirty = true;
                 refreshCacheSizeLabel();
                 m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
                 m_statusTimerFrames = 180;
@@ -554,6 +584,7 @@ void App::playTrack(Track track) {
     m_currentTrack = track;
     m_hasTrack = true;
     m_currentLyrics.clear();
+    m_lyricsFetchedOnline = false;
 
     // If online track is not cached yet, download to SD cache first
     if (track.localPath.empty() && track.source == TrackSource::YouTubeMusic) {
@@ -562,25 +593,7 @@ void App::playTrack(Track track) {
             m_statusTimerFrames = 180;
             return;
         }
-        m_statusBanner = "Buffering from YouTube Music...";
-        m_statusTimerFrames = 300;
-
-        // Render one frame so user sees the buffering banner immediately (unless screens are off)
-        if (!m_backlightsOff) {
-            RenderState rs{};
-            rs.activeTab = m_activeTab;
-            rs.selectedIndex = m_selectedIndex;
-            rs.scrollOffset = m_scrollOffset;
-            rs.hasTrack = true;
-            rs.currentTrack = &m_currentTrack;
-            rs.coverArt = &m_coverArt;
-            rs.visibleTracks = currentList();
-            rs.statusBanner = m_statusBanner;
-            rs.wifiConnected = m_wifiConnected;
-            rs.batteryPercent = m_batteryPercent;
-            rs.settings = m_settings;
-            m_renderer.render(rs);
-        }
+        renderImmediateFrame("Buffering from YouTube Music...");
 
         std::string err;
         if (!YtmApi::downloadTrack(track, false, nullptr, &err)) {
@@ -588,6 +601,7 @@ void App::playTrack(Track track) {
             m_statusTimerFrames = 240;
             return;
         }
+        m_cacheDirty = true;
         m_currentTrack = track;
         if (m_queueIndex >= 0 && m_queueIndex < static_cast<int>(m_queue.size())) {
             m_queue[m_queueIndex] = track;
@@ -602,14 +616,20 @@ void App::playTrack(Track track) {
 
     m_statusBanner.clear();
 
-    // Load real album cover art (embedded ID3v2 JPEG for MP3s, or cached/fetched YouTube thumbnail)
-    loadCoverArtForTrack(track);
+    // Load local/cached cover art and local .lrc immediately (zero network wait)
+    loadCoverArtForTrack(track, false);
+    m_currentLyrics = SdLibrary::loadLyricsForTrack(track);
 
-    // Load local .lrc lyrics (or fetch from LRCLib if online)
-    if (m_settings.offlineOnly || !m_wifiConnected) {
-        m_currentLyrics = SdLibrary::loadLyricsForTrack(track);
-    } else {
-        m_currentLyrics = YtmApi::fetchSyncedLyrics(track);
+    // Paint the playing track immediately before any optional online cover/lyrics fetch
+    renderImmediateFrame("");
+
+    if (!m_coverArt.isLoaded() && track.source == TrackSource::YouTubeMusic &&
+        !m_settings.offlineOnly && m_wifiConnected) {
+        loadCoverArtForTrack(track, true);
+    }
+
+    if (m_showLyrics) {
+        fetchLyricsIfNeeded();
     }
 }
 
@@ -669,8 +689,7 @@ void App::triggerSearchKeyboard() {
     SwkbdButton btn = swkbdInputText(&swkbd, buf, sizeof(buf));
     if (btn == SWKBD_BUTTON_RIGHT && buf[0] != '\0') {
         m_searchQuery = buf;
-        m_statusBanner = "Searching \"" + m_searchQuery + "\"...";
-        m_statusTimerFrames = 240;
+        renderImmediateFrame("Searching \"" + m_searchQuery + "\"...");
 
         std::string err;
         m_searchTracks = YtmApi::searchSongs(m_searchQuery, &err);
@@ -694,6 +713,7 @@ void App::loadHomeFeed() {
         m_statusTimerFrames = 180;
         return;
     }
+    renderImmediateFrame("Loading Home feed...");
     std::string err;
     m_homeTracks = YtmApi::fetchHomeFeed(&err);
     m_selectedIndex = 0;
@@ -718,6 +738,7 @@ void App::loadLibraryPlaylists() {
         m_statusTimerFrames = 180;
         return;
     }
+    renderImmediateFrame("Loading playlists...");
     std::string err;
     m_playlists = YtmApi::fetchLibraryPlaylists(&err);
     m_selectedIndex = 0;
@@ -739,6 +760,7 @@ void App::openPlaylist(int index) {
     }
 
     const Playlist& pl = m_playlists[index];
+    renderImmediateFrame("Loading " + pl.title + "...");
     std::string err;
     m_playlistTracks = YtmApi::fetchPlaylistTracks(pl.browseId, &err);
     if (!err.empty()) {
@@ -769,10 +791,11 @@ void App::downloadSelectedTrack() {
         m_statusTimerFrames = 150;
         return;
     }
+    renderImmediateFrame("Downloading " + tr.title + "...");
     std::string err;
     if (YtmApi::downloadTrack(tr, true, nullptr, &err)) {
         m_sdTracks = SdLibrary::scanLocalTracks();
-        m_statusBanner = "Saved to SD card for offline pocket play!";
+        m_statusBanner = "Saved to SD card for offline play!";
     } else {
         m_statusBanner = "Download failed: " + err;
     }
@@ -791,6 +814,7 @@ void App::downloadSelectedPlaylist() {
     }
 
     const Playlist& pl = m_playlists[m_selectedIndex];
+    renderImmediateFrame("Loading " + pl.title + "...");
     std::string err;
     auto tracks = YtmApi::fetchPlaylistTracks(pl.browseId, &err);
     if (!err.empty() || tracks.empty()) {
@@ -807,25 +831,8 @@ void App::downloadSelectedPlaylist() {
             m_statusBanner = "Cancelled after " + std::to_string(saved) + " tracks";
             break;
         }
-        m_statusBanner = "DL " + std::to_string(i + 1) + "/" + std::to_string(tracks.size()) +
-                         ": " + tracks[i].title + " (hold B to cancel)";
-
-        if (!m_backlightsOff) {
-            RenderState rs{};
-            rs.activeTab = m_activeTab;
-            rs.selectedIndex = m_selectedIndex;
-            rs.scrollOffset = m_scrollOffset;
-            rs.hasTrack = m_hasTrack;
-            rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
-            rs.coverArt = &m_coverArt;
-            rs.visiblePlaylists = &m_playlists;
-            rs.statusBanner = m_statusBanner;
-            rs.signedIn = true;
-            rs.wifiConnected = m_wifiConnected;
-            rs.batteryPercent = m_batteryPercent;
-            rs.settings = m_settings;
-            m_renderer.render(rs);
-        }
+        renderImmediateFrame("DL " + std::to_string(i + 1) + "/" + std::to_string(tracks.size()) +
+                             ": " + tracks[i].title + " (hold B)");
 
         std::string dlErr;
         if (YtmApi::downloadTrack(tracks[i], true, nullptr, &dlErr)) {
@@ -854,32 +861,83 @@ void App::reloadAccount() {
     m_statusTimerFrames = 200;
 }
 
-void App::loadCoverArtForTrack(const Track& track) {
-    m_coverArt.clear();
+void App::loadCoverArtForTrack(const Track& track, bool allowNetwork) {
+    if (!allowNetwork) {
+        m_coverArt.clear();
 
-    // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline!)
-    if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
-        if (m_coverArt.loadFromMp3File(track.localPath)) {
-            return;
+        // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline!)
+        if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
+            if (m_coverArt.loadFromMp3File(track.localPath)) {
+                return;
+            }
         }
-    }
 
-    // 2. Cached JPEG thumbnail on SD card
-    if (!track.id.empty()) {
-        std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
-                                SdLibrary::sanitizeFilename(track.id) + ".jpg";
-        if (m_coverArt.loadFromJpegFile(cachedJpg)) {
-            return;
+        // 2. Cached JPEG thumbnail on SD card
+        if (!track.id.empty()) {
+            std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
+                                    SdLibrary::sanitizeFilename(track.id) + ".jpg";
+            if (m_coverArt.loadFromJpegFile(cachedJpg)) {
+                return;
+            }
         }
+        return;
     }
 
     // 3. Download thumbnail from YouTube Music if online
     if (!m_settings.offlineOnly && m_wifiConnected && track.source == TrackSource::YouTubeMusic) {
         std::string jpgPath = YtmApi::fetchThumbnailToCache(track);
         if (!jpgPath.empty()) {
+            m_cacheDirty = true;
             m_coverArt.loadFromJpegFile(jpgPath);
         }
     }
+}
+
+void App::fetchLyricsIfNeeded() {
+    if (!m_hasTrack || !m_currentLyrics.empty() || m_lyricsFetchedOnline) return;
+    if (m_settings.offlineOnly || !m_wifiConnected) return;
+    m_lyricsFetchedOnline = true;
+    renderImmediateFrame("Fetching synced lyrics...");
+    m_currentLyrics = YtmApi::fetchSyncedLyrics(m_currentTrack);
+    m_statusBanner.clear();
+    m_statusTimerFrames = 0;
+}
+
+void App::renderImmediateFrame(const std::string& banner) {
+    if (!banner.empty()) {
+        m_statusBanner = banner;
+        m_statusTimerFrames = 300;
+    }
+    if (m_backlightsOff || !m_rendererReady) return;
+    RenderState rs{};
+    rs.activeTab = m_activeTab;
+    rs.selectedIndex = m_selectedIndex;
+    rs.scrollOffset = m_scrollOffset;
+    rs.showLyrics = m_showLyrics;
+    rs.hasTrack = m_hasTrack;
+    rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
+    rs.coverArt = &m_coverArt;
+    rs.currentLyrics = &m_currentLyrics;
+    rs.playing = m_player.isPlaying();
+    rs.paused = m_player.isPaused();
+    rs.elapsedSec = m_player.getPositionSec();
+    rs.durationSec = m_player.getDurationSec();
+    rs.visLevels = m_player.getVisualizerLevels();
+    rs.visibleTracks = currentList();
+    rs.visiblePlaylists = &m_playlists;
+    rs.inPlaylistDetail = m_inPlaylistDetail;
+    rs.openPlaylistTitle = m_openPlaylistTitle;
+    rs.queueIndex = m_queueIndex;
+    rs.queueCount = static_cast<int>(m_queue.size());
+    rs.searchQuery = m_searchQuery;
+    rs.statusBanner = m_statusBanner;
+    rs.cacheSizeLabel = m_cacheSizeLabel;
+    rs.signedIn = YtmAuth::isSignedIn();
+    rs.wifiConnected = m_wifiConnected;
+    rs.batteryPercent = m_batteryPercent;
+    rs.charging = m_charging;
+    rs.settings = m_settings;
+    m_renderer.render(rs);
 }
 
 void App::refreshCacheSizeLabel() {
@@ -893,6 +951,7 @@ void App::refreshCacheSizeLabel() {
         snprintf(buf, sizeof(buf), "0 KB");
     }
     m_cacheSizeLabel = buf;
+    m_cacheDirty = false;
 }
 
 const std::vector<Track>* App::currentList() const {

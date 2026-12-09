@@ -1,4 +1,4 @@
---atlas -f rgba8888 -z auto
+--atlas -f rgba4444 -z auto
 aero/top_status_bar.png
 aero/top_footer_bar.png
 aero/top_glass_card_shadow.png

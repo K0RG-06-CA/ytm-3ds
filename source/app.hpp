@@ -39,7 +39,9 @@ private:
     void downloadSelectedTrack();
     void downloadSelectedPlaylist();
     void reloadAccount();
-    void loadCoverArtForTrack(const Track& track);
+    void loadCoverArtForTrack(const Track& track, bool allowNetwork);
+    void fetchLyricsIfNeeded();
+    void renderImmediateFrame(const std::string& banner);
     void refreshCacheSizeLabel();
 
     const std::vector<Track>* currentList() const;
@@ -82,16 +84,23 @@ private:
     bool m_hasTrack = false;
     Track m_currentTrack;
     std::vector<LyricLine> m_currentLyrics;
+    bool m_lyricsFetchedOnline = false;
 
     std::string m_searchQuery;
     std::string m_statusBanner;
     std::string m_cacheSizeLabel;
     int m_statusTimerFrames = 0;
+    bool m_cacheDirty = true;
 
     bool m_wifiConnected = false;
     int m_batteryPercent = 100;
     bool m_charging = false;
     int m_statusPollCounter = 0;
+    int m_shellPollCounter = 0;
+    bool m_lidClosed = false;
+
+    int m_navRepeatDir = 0;
+    int m_navRepeatTimer = 0;
 
     bool m_manualScreenOff = false;
     bool m_backlightsOff = false;
