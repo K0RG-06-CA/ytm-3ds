@@ -17,9 +17,9 @@ struct RenderState {
 
     bool showLyrics = false;
     bool hasTrack = false;
-    Track currentTrack;
+    const Track* currentTrack = nullptr;
     const CoverArt* coverArt = nullptr;
-    std::vector<LyricLine> currentLyrics;
+    const std::vector<LyricLine>* currentLyrics = nullptr;
 
     bool playing = false;
     bool paused = false;

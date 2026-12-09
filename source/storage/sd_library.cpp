@@ -164,17 +164,19 @@ AudioFormat SdLibrary::detectFormat(const std::string& path) {
 
 std::string SdLibrary::sanitizeFilename(const std::string& name) {
     std::string out;
-    out.reserve(name.size());
+    out.reserve(std::min<size_t>(name.size(), 80));
     for (char c : name) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_' || c == '.') {
+        // Disallow '.' and path separators to strictly prevent path traversal ("..")
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_') {
             out.push_back(c);
         } else {
             out.push_back('_');
         }
+        if (out.size() >= 80) break;
     }
+    out = trim(out);
     if (out.empty()) out = "track";
-    if (out.size() > 80) out.resize(80);
-    return trim(out);
+    return out;
 }
 
 std::vector<Track> SdLibrary::scanLocalTracks() {

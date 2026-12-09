@@ -232,7 +232,7 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
     drawTextRight(TOP_WIDTH - 14.0f, 6.0f, FONT_CAPTION, COLOR_TEXT_MUTED, statusRight);
 
     // 2. Main Content Area
-    if (!state.hasTrack) {
+    if (!state.hasTrack || !state.currentTrack) {
         // Metro empty / welcome state
         C2D_DrawRectSolid(14.0f, 52.0f, 0.3f, 4.0f, 112.0f, accent);
         drawText(28.0f, 50.0f, FONT_TITLE_LG, COLOR_TEXT_PRIMARY, "ready to play");
@@ -244,17 +244,18 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
     } else if (state.showLyrics) {
         // Metro Synced Lyrics View
         drawText(14.0f, 28.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                 "LYRICS  —  " + truncate(state.currentTrack.title, 36));
+                 "LYRICS  —  " + truncate(state.currentTrack->title, 36));
 
-        if (state.currentLyrics.empty()) {
+        if (!state.currentLyrics || state.currentLyrics->empty()) {
             C2D_DrawRectSolid(14.0f, 92.0f, 0.3f, 3.0f, 46.0f, accent);
             drawText(26.0f, 94.0f, FONT_ROW_TITLE, COLOR_TEXT_SECOND, "No synced lyrics found");
             drawText(26.0f, 118.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
                      "Place a matching .lrc file on SD or connect to Wi-Fi for LRCLib.");
         } else {
+            const auto& lyrics = *state.currentLyrics;
             int activeIdx = 0;
-            for (size_t i = 0; i < state.currentLyrics.size(); ++i) {
-                if (state.currentLyrics[i].timeSec <= state.elapsedSec + 0.15) {
+            for (size_t i = 0; i < lyrics.size(); ++i) {
+                if (lyrics[i].timeSec <= state.elapsedSec + 0.15) {
                     activeIdx = static_cast<int>(i);
                 } else {
                     break;
@@ -265,21 +266,21 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
             int startLine = activeIdx - 1;
             for (int slot = 0; slot < 4; ++slot) {
                 int idx = startLine + slot;
-                if (idx < 0 || idx >= static_cast<int>(state.currentLyrics.size())) continue;
+                if (idx < 0 || idx >= static_cast<int>(lyrics.size())) continue;
                 bool isCurrent = (idx == activeIdx);
                 if (isCurrent) {
                     C2D_DrawRectSolid(14.0f, yPositions[slot] + 2.0f, 0.3f, 3.0f, 22.0f, accent);
                     drawText(24.0f, yPositions[slot], FONT_LYRIC_NOW, COLOR_TEXT_PRIMARY,
-                             truncate(state.currentLyrics[idx].text, 36));
+                             truncate(lyrics[idx].text, 36));
                 } else {
                     drawText(24.0f, yPositions[slot], FONT_SUBTITLE, COLOR_TEXT_MUTED,
-                             truncate(state.currentLyrics[idx].text, 44));
+                             truncate(lyrics[idx].text, 44));
                 }
             }
         }
     } else {
         // Metro Now Playing View
-        const Track& tr = state.currentTrack;
+        const Track& tr = *state.currentTrack;
 
         // Sharp Metro Album Art Tile (104 x 104) — real JPEG / ID3v2 texture or Metro monogram fallback
         float tileX = 14.0f;
@@ -330,7 +331,8 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
     }
 
     // 4. Bottom Metro Progress Bar & Nintendo Glyph Hints
-    double dur = (state.durationSec > 0.0) ? state.durationSec : state.currentTrack.durationSec;
+    double trackDur = state.currentTrack ? state.currentTrack->durationSec : 0.0;
+    double dur = (state.durationSec > 0.0) ? state.durationSec : trackDur;
     float pct = (dur > 0.0) ? static_cast<float>(std::min(1.0, state.elapsedSec / dur)) : 0.0f;
 
     float barX = 14.0f;
@@ -493,7 +495,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
                 const Track& item = (*tracks)[idx];
                 float ry = listStartY + i * ROW_HEIGHT;
                 bool sel = (idx == state.selectedIndex);
-                bool isNow = state.hasTrack && (item.id == state.currentTrack.id);
+                bool isNow = state.hasTrack && state.currentTrack && (item.id == state.currentTrack->id);
 
                 if (sel) {
                     C2D_DrawRectSolid(0.0f, ry, 0.25f, BOT_WIDTH, ROW_HEIGHT - 2.0f, COLOR_SURFACE);

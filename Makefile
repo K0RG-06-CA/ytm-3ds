@@ -29,7 +29,7 @@ APP_AUTHOR      := ytm-3ds
 #---------------------------------------------------------------------------------
 ARCH            := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS          := -g -Wall -O2 -mword-relocations \
+CFLAGS          := -Wall -O2 -DNDEBUG -mword-relocations \
                    -ffunction-sections -fdata-sections \
                    $(ARCH)
 
@@ -37,8 +37,8 @@ CFLAGS          += $(INCLUDE) -D__3DS__
 
 CXXFLAGS        := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 
-ASFLAGS         := -g $(ARCH)
-LDFLAGS         := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+ASFLAGS         := $(ARCH)
+LDFLAGS         := -specs=3dsx.specs $(ARCH) -Wl,--gc-sections -Wl,-Map,$(notdir $*.map)
 
 LIBS            := -lcitro2d -lcitro3d \
                    -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \

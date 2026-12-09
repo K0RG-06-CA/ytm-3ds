@@ -79,6 +79,7 @@ void App::shutdown() {
     m_coverArt.clear();
     m_renderer.shutdown();
     HttpClient::shutdown();
+    YtmAuth::clear();
 
     if (m_socReady) {
         socExit();
@@ -185,9 +186,9 @@ void App::run() {
             }
         }
 
-        // When screens are off (lid closed or manual pocket screen-off), skip GPU rendering to save battery
+        // When screens are off (lid closed or manual pocket screen-off), sleep 32ms (~30Hz polling) to maximize battery
         if (m_backlightsOff) {
-            svcSleepThread(16 * 1000 * 1000);
+            svcSleepThread(32 * 1000 * 1000);
             continue;
         }
 
@@ -197,9 +198,9 @@ void App::run() {
         rs.scrollOffset = m_scrollOffset;
         rs.showLyrics = m_showLyrics;
         rs.hasTrack = m_hasTrack;
-        rs.currentTrack = m_currentTrack;
+        rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
         rs.coverArt = &m_coverArt;
-        rs.currentLyrics = m_currentLyrics;
+        rs.currentLyrics = &m_currentLyrics;
         rs.playing = m_player.isPlaying();
         rs.paused = m_player.isPaused();
         rs.elapsedSec = m_player.getPositionSec();
@@ -501,7 +502,8 @@ void App::playTrack(Track track) {
         rs.selectedIndex = m_selectedIndex;
         rs.scrollOffset = m_scrollOffset;
         rs.hasTrack = true;
-        rs.currentTrack = track;
+        rs.currentTrack = &m_currentTrack;
+        rs.coverArt = &m_coverArt;
         rs.visibleTracks = currentList();
         rs.statusBanner = m_statusBanner;
         rs.wifiConnected = m_wifiConnected;
@@ -739,7 +741,8 @@ void App::downloadSelectedPlaylist() {
         rs.selectedIndex = m_selectedIndex;
         rs.scrollOffset = m_scrollOffset;
         rs.hasTrack = m_hasTrack;
-        rs.currentTrack = m_currentTrack;
+        rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
+        rs.coverArt = &m_coverArt;
         rs.visiblePlaylists = &m_playlists;
         rs.statusBanner = m_statusBanner;
         rs.signedIn = true;

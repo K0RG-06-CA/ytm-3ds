@@ -40,16 +40,26 @@ struct WavDecoder {
             char chunkId[4];
             uint32_t chunkSize = 0;
             if (fread(chunkId, 1, 4, fp) != 4 || fread(&chunkSize, 4, 1, fp) != 1) break;
+            if (chunkSize > 0x7FFFFFFFu) {
+                close();
+                return false;
+            }
             if (memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16) {
                 uint16_t audioFmt = 0, ch = 0, bps = 0;
                 uint32_t sr = 0;
-                fread(&audioFmt, 2, 1, fp);
-                fread(&ch, 2, 1, fp);
-                fread(&sr, 4, 1, fp);
-                fseek(fp, 6, SEEK_CUR);
-                fread(&bps, 2, 1, fp);
-                if (chunkSize > 16) fseek(fp, chunkSize - 16, SEEK_CUR);
-                if (audioFmt != 1 || bps != 16 || (ch != 1 && ch != 2)) {
+                if (fread(&audioFmt, 2, 1, fp) != 1 ||
+                    fread(&ch, 2, 1, fp) != 1 ||
+                    fread(&sr, 4, 1, fp) != 1 ||
+                    fseek(fp, 6, SEEK_CUR) != 0 ||
+                    fread(&bps, 2, 1, fp) != 1) {
+                    close();
+                    return false;
+                }
+                if (chunkSize > 16 && fseek(fp, static_cast<long>(chunkSize - 16), SEEK_CUR) != 0) {
+                    close();
+                    return false;
+                }
+                if (audioFmt != 1 || bps != 16 || (ch != 1 && ch != 2) || sr < 8000 || sr > 96000) {
                     close();
                     return false;
                 }
@@ -62,7 +72,7 @@ struct WavDecoder {
                 dataBytes = chunkSize;
                 gotData = true;
             } else {
-                fseek(fp, chunkSize, SEEK_CUR);
+                if (fseek(fp, static_cast<long>(chunkSize), SEEK_CUR) != 0) break;
             }
         }
         if (!gotFmt || !gotData) {

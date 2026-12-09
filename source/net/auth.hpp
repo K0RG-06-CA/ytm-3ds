@@ -11,6 +11,8 @@ public:
 
     // Loads cookies.txt (supports both Netscape cookies.txt and raw Cookie header format)
     static bool loadFromSd();
+    // Securely zeroes in-memory cookie/SAPISID secrets
+    static void clear();
 
     static bool isSignedIn();
     static std::string statusSummary();
