@@ -186,21 +186,68 @@ int64_t clampEnd(int64_t start, uint64_t size, bool unknown, int64_t limit) {
     return start + static_cast<int64_t>(size);
 }
 
-typedef __int128 i128_t;
-typedef unsigned __int128 u128_t;
+// 128-bit products via 32-bit limbs (this ARM target has no __int128).
+struct U128Pair {
+    uint64_t hi;
+    uint64_t lo;
+};
+
+U128Pair mulU64(uint64_t a, uint64_t b) {
+    uint64_t aLo = a & 0xFFFFFFFFULL;
+    uint64_t aHi = a >> 32;
+    uint64_t bLo = b & 0xFFFFFFFFULL;
+    uint64_t bHi = b >> 32;
+    uint64_t p0 = aLo * bLo;
+    uint64_t p1 = aLo * bHi;
+    uint64_t p2 = aHi * bLo;
+    uint64_t p3 = aHi * bHi;
+    uint64_t mid = (p0 >> 32) + (p1 & 0xFFFFFFFFULL) + (p2 & 0xFFFFFFFFULL);
+    U128Pair r;
+    r.lo = (mid << 32) | (p0 & 0xFFFFFFFFULL);
+    r.hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
+    return r;
+}
+
+// Divisor must fit 32 bits (all call sites use <= 48000, except 10^6).
+U128Pair divU128ByU32(U128Pair n, uint64_t d) {
+    uint64_t limb[4] = {n.hi >> 32, n.hi & 0xFFFFFFFFULL, n.lo >> 32, n.lo & 0xFFFFFFFFULL};
+    uint64_t q[4] = {0, 0, 0, 0};
+    uint64_t rem = 0;
+    for (int i = 0; i < 4; ++i) {
+        uint64_t cur = (rem << 32) | limb[i];
+        q[i] = cur / d;
+        rem = cur % d;
+    }
+    U128Pair r;
+    r.hi = (q[0] << 32) | q[1];
+    r.lo = (q[2] << 32) | q[3];
+    return r;
+}
+
+uint64_t absI64(int64_t v) {
+    return (v >= 0) ? static_cast<uint64_t>(v)
+                    : static_cast<uint64_t>(-(v + 1)) + 1ULL;
+}
 
 int64_t tcToMs(uint64_t tc, uint64_t scaleNs) {
-    u128_t ms = (static_cast<u128_t>(tc) * static_cast<u128_t>(scaleNs)) / 1000000u;
-    if (ms > static_cast<u128_t>(INT64_MAX)) return INT64_MAX;
-    return static_cast<int64_t>(ms);
+    if (scaleNs == 0) return 0;
+    U128Pair q = divU128ByU32(mulU64(tc, scaleNs), 1000000ULL);
+    if (q.hi != 0 || q.lo > static_cast<uint64_t>(INT64_MAX)) return INT64_MAX;
+    return static_cast<int64_t>(q.lo);
 }
 
 int64_t mulDivSat(int64_t a, int64_t b, int64_t d) {
     if (d == 0) return 0;
-    i128_t v = (static_cast<i128_t>(a) * static_cast<i128_t>(b)) / static_cast<i128_t>(d);
-    if (v > static_cast<i128_t>(INT64_MAX)) return INT64_MAX;
-    if (v < static_cast<i128_t>(INT64_MIN)) return INT64_MIN;
-    return static_cast<int64_t>(v);
+    bool neg = (a < 0) != (b < 0) != (d < 0);
+    uint64_t limit = neg ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
+                         : static_cast<uint64_t>(INT64_MAX);
+    U128Pair q = divU128ByU32(mulU64(absI64(a), absI64(b)), absI64(d));
+    if (q.hi != 0 || q.lo > limit) return neg ? INT64_MIN : INT64_MAX;
+    if (neg) {
+        if (q.lo == static_cast<uint64_t>(INT64_MAX) + 1ULL) return INT64_MIN;
+        return -static_cast<int64_t>(q.lo);
+    }
+    return static_cast<int64_t>(q.lo);
 }
 
 } // namespace
