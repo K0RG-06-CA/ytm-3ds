@@ -45,10 +45,48 @@ Open **FBI** on your 3DS / 2DS, select `Remote Install -> Scan QR Code`, and sca
 2. Open **Homebrew Launcher** and start **YTM-3DS**.
 
 ### Sign In to YouTube Music (Wi-Fi Portal)
-1. Open the **Library** tab (or `Config -> Google Auth`) on your 3DS / 2DS and press `A` or tap to start **Wi-Fi Sign-In**.
-2. On a phone or PC on the same Wi-Fi, open the local URL shown on your 3DS / 2DS (for example `http://192.168.1.42:8080`).
-3. Enter the 4-digit PIN from your 3DS / 2DS screen, then upload `cookies.txt` or paste a `Cookie:` header / `Copy as cURL` from `music.youtube.com` and tap **Connect**.
-4. You can also place `cookies.txt` directly at `sdmc:/3ds/ytm-3ds/cookies.txt` and press `X` on the Library tab.
+
+#### Step 1: Get your YouTube Music cookies (choose one method)
+
+**Option 1 — Browser DevTools (recommended, no extensions or extra tools):**
+1. Open [music.youtube.com](https://music.youtube.com) in Firefox, Chrome, or Edge and make sure you are signed in.
+2. Open DevTools (`F12`), switch to the **Network** tab, and click **Library** or refresh the page.
+3. Click any request to `music.youtube.com` (for example `browse` or `next`).
+4. Right-click that request → **Copy → Copy as cURL** (or copy the `Cookie:` header from **Request Headers**).
+
+**Option 2 — `Get cookies.txt LOCALLY` browser extension:**
+1. Open [music.youtube.com](https://music.youtube.com) while signed in.
+2. Click the extension icon and export cookies for the **current site only** as `cookies.txt`.
+
+**Option 3 — `yt-dlp` (PowerShell / Terminal):**
+Make sure you save to a writable folder like your Desktop (not `C:\WINDOWS\system32`) and filter to YouTube cookies so the file stays small (under YTM-3DS's 64 KB limit) and doesn't include other websites:
+
+```powershell
+# PowerShell (Windows) — replace "firefox" with "chrome" or "edge" if needed
+yt-dlp --cookies-from-browser firefox --cookies "$HOME\Desktop\all_cookies.txt" --skip-download "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+Select-String -Path "$HOME\Desktop\all_cookies.txt" -Pattern "^(#|.*youtube\.com\t)" | ForEach-Object { $_.Line } | Set-Content "$HOME\Desktop\cookies.txt"
+Remove-Item "$HOME\Desktop\all_cookies.txt"
+```
+
+```bash
+# macOS / Linux — replace "firefox" with "chrome" if needed
+yt-dlp --cookies-from-browser firefox --cookies ~/Desktop/all_cookies.txt --skip-download "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+grep -E '^(#|.*youtube\.com\t)' ~/Desktop/all_cookies.txt > ~/Desktop/cookies.txt
+rm ~/Desktop/all_cookies.txt
+```
+
+#### Step 2: Send cookies to your 3DS / 2DS
+1. Open the **Library** tab (or `Settings -> Google Auth`) on your 3DS / 2DS and press `A` or tap to start **Wi-Fi Sign-In**.
+2. On a phone or PC on the **same Wi-Fi**, open the local URL shown on your 3DS / 2DS (for example `http://192.168.1.42:8080`).
+3. Enter the **4-digit PIN** shown on your 3DS / 2DS screen, then upload `cookies.txt` or paste your `Copy as cURL` / `Cookie:` header and click **Connect**.
+4. *(Alternative without Wi-Fi Portal)* Copy `cookies.txt` directly to `sdmc:/3ds/ytm-3ds/cookies.txt` on your SD card and press `X` on the Library tab.
+
+#### How Sign-In Works & Safety
+- **Stays on your local network:** Wi-Fi Sign-In runs a temporary local HTTP server directly on your 3DS / 2DS protected by a random 4-digit PIN, and shuts down automatically as soon as you connect (or press `B`). Your cookies are never sent to any third-party server.
+- **Direct HTTPS to YouTube Music:** YTM-3DS uses `SAPISID` / `__Secure-3PAPISID` to generate standard `SAPISIDHASH` headers and connects directly to `music.youtube.com` over TLS 1.2+ using bundled CA certificates (`romfs/certs/cacert.pem`).
+- **YouTube-only filtering:** When parsing `cookies.txt`, YTM-3DS ignores cookies from non-YouTube domains and rejects files larger than 64 KB.
+- **Clean sign-out:** Choosing `Settings -> Google Auth -> Sign Out` securely zeroes your session from RAM (`mbedtls_platform_zeroize`) and deletes `sdmc:/3ds/ytm-3ds/cookies.txt`.
+- **Keep cookies private:** Treat `cookies.txt` like a password—never share it or upload it publicly. If you ever think it was exposed, signing out of YouTube Music in your browser (or revoking the session in your Google Account security settings) invalidates it.
 
 ### Offline Music
 Copy `.mp3`, `.opus`, `.ogg`, `.webm`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
