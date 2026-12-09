@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models.hpp"
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -15,7 +16,7 @@ public:
     static constexpr const char* kSettingsPath = "sdmc:/3ds/ytm-3ds/settings.json";
 
     static void ensureDirectories();
-    static std::vector<Track> scanLocalTracks();
+    static std::vector<Track> scanLocalTracks(std::atomic<bool>* cancelFlag = nullptr);
 
     static std::vector<LyricLine> parseLrcText(const std::string& lrcText);
     static std::vector<LyricLine> loadLyricsForTrack(const Track& track);
@@ -27,7 +28,7 @@ public:
     static void loadSettings(AppSettings& settings);
     static void saveSettings(const AppSettings& settings);
 
-    static uint64_t getCacheSizeBytes();
+    static uint64_t getCacheSizeBytes(std::atomic<bool>* cancelFlag = nullptr);
     static int clearCache();
 };
 

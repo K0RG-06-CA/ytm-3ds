@@ -262,8 +262,7 @@ std::string buildLoginPage(const std::string& errorMsg,
         "<label for='proxy_url'>Proxy URL (e.g. http://192.168.1.50:8787 or https://...)</label>"
         "<input id='proxy_url' name='proxy_url' type='text' maxlength='256' value='" + htmlEscape(proxyUrl) + "' placeholder='http://192.168.1.50:8787'>"
         "<label for='proxy_token'>Proxy Token (X-Proxy-Token)</label>"
-        "<input id='proxy_token' name='proxy_token' type='password' maxlength='256' value='' placeholder='" +
-        std::string(proxyToken.empty() ? "your-proxy-token" : "saved token kept if blank") + "'>"
+        "<input id='proxy_token' name='proxy_token' type='password' maxlength='256' value='' placeholder='your-proxy-token'>"
         "<div class='tip'>Run <code>python3 proxy/ytm_proxy.py</code> on your PC/Pi/VPS. Leave the token blank to keep the saved token.</div>"
         "<h2>2. YouTube Music Cookies (optional if already signed in)</h2>"
         "<label for='file'>Load cookies.txt file</label>"
@@ -293,12 +292,28 @@ std::string buildSuccessPage(const std::string& detail) {
 
 bool isHostAllowed(const std::string& hdrs, const std::string& expectedHost) {
     size_t p = 0;
+    int hostCount = 0;
+    std::string seenHost;
     while (p < hdrs.size()) {
         size_t nl = hdrs.find("\r\n", p);
         std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
         if (line.size() > 5 && strncasecmp(line.c_str(), "Host:", 5) == 0) {
-            std::string host = trimAscii(line.substr(5));
-            return host == expectedHost;
+            ++hostCount;
+            seenHost = trimAscii(line.substr(5));
+        }
+        if (nl == std::string::npos) break;
+        p = nl + 2;
+    }
+    return hostCount == 1 && seenHost == expectedHost;
+}
+
+bool hasTransferEncoding(const std::string& hdrs) {
+    size_t p = 0;
+    while (p < hdrs.size()) {
+        size_t nl = hdrs.find("\r\n", p);
+        std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+        if (line.size() > 17 && strncasecmp(line.c_str(), "Transfer-Encoding:", 18) == 0) {
+            return true;
         }
         if (nl == std::string::npos) break;
         p = nl + 2;
@@ -310,6 +325,12 @@ bool isHostAllowed(const std::string& hdrs, const std::string& expectedHost) {
 
 LoginPortal::~LoginPortal() {
     stop();
+}
+
+double LoginPortal::secondsRemaining() const {
+    if (m_listenFd < 0 || m_expiresAtMs == 0) return 0.0;
+    double ms = static_cast<double>(m_expiresAtMs) - static_cast<double>(osGetTime());
+    return ms > 0.0 ? ms / 1000.0 : 0.0;
 }
 
 bool LoginPortal::start(uint16_t port,
@@ -376,6 +397,9 @@ void LoginPortal::stop() {
     m_url.clear();
     zeroizeStr(m_pin);
     zeroizeStr(m_initialProxyToken);
+    zeroizeStr(m_submittedProxyToken);
+    m_submittedProxyUrl.clear();
+    m_hasSubmittedProxy = false;
 }
 
 LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
@@ -399,6 +423,13 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
         int flags = fcntl(clientFd, F_GETFL, 0);
         if (flags >= 0) {
             fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+        }
+
+        if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+            gracefulClose(clientFd);
+            stop();
+            if (outMessage) *outMessage = "Wi-Fi Portal expired (3 min timeout)";
+            return LoginPortalEvent::Error;
         }
 
         std::string msg;
@@ -509,6 +540,10 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
         sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Bad Content-Length</body></html>");
         return false;
     }
+    if (hasTransferEncoding(hdrs)) {
+        sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Bad request</body></html>");
+        return false;
+    }
     // Q5: Reject DNS rebinding / mismatched Host headers
     if (!isHostAllowed(hdrs, m_expectedHost)) {
         sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Invalid Host header</body></html>");
@@ -524,11 +559,16 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     }
 
     if (reqLine.rfind("GET / ", 0) == 0) {
-        sendHttpResponse(clientFd, 200, "OK", buildLoginPage("", m_initialProxyUrl, m_initialProxyToken));
+        // Unauthenticated GET reveals nothing saved: no proxy URL, no token state.
+        sendHttpResponse(clientFd, 200, "OK", buildLoginPage("", "", ""));
         return true;
     }
 
     if (reqLine.rfind("POST /login ", 0) == 0) {
+        if (req.size() < headerEnd + 4 + contentLength) {
+            sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Incomplete body</body></html>");
+            return false;
+        }
         std::string body = req.substr(headerEnd + 4, contentLength);
         std::string submittedPin = trimAscii(extractFormField(body, "pin"));
         std::string cookiesText = trimAscii(extractFormField(body, "cookies"));

@@ -36,6 +36,28 @@ void ensureProxyLock() {
     }
 }
 
+bool detectAudioMagic(const std::string& path, AudioFormat& outFmt);
+
+bool jsonNestingOk(const std::string& body) {
+    int depth = 0;
+    bool inStr = false;
+    bool esc = false;
+    for (char c : body) {
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+        } else if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > kMaxJsonDepth) return false;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
 bool isValidVideoId(const std::string& id) {
     if (id.empty() || id.size() > 16) return false;
     for (unsigned char c : id) {
@@ -278,13 +300,17 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
 
                 const std::string baseCache = std::string(SdLibrary::kCacheDir) + "/" +
                                               SdLibrary::sanitizeFilename(videoId);
-                for (const char* ext : {".webm", ".opus"}) {
+                for (const char* ext : {".webm", ".opus", ".mp3", ".wav"}) {
                     std::string cachePath = baseCache + ext;
                     struct stat st {};
                     if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024) {
-                        tr.localPath = cachePath;
-                        tr.cached = true;
-                        break;
+                        AudioFormat cachedFmt = AudioFormat::Unknown;
+                        if (detectAudioMagic(cachePath, cachedFmt)) {
+                            tr.localPath = cachePath;
+                            tr.cached = true;
+                            tr.format = cachedFmt;
+                            break;
+                        }
                     }
                 }
 
@@ -514,7 +540,10 @@ bool YtmApi::hasProxy() {
 std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* outError,
                                        std::atomic<bool>* cancelFlag) {
     std::vector<Track> results;
-    if (query.empty()) return results;
+    if (query.empty()) {
+        if (outError) *outError = "Empty search query";
+        return results;
+    }
     if (cancelFlag && cancelFlag->load()) {
         if (outError) *outError = "Cancelled";
         return results;
@@ -530,6 +559,10 @@ std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* ou
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -559,6 +592,10 @@ std::vector<Track> YtmApi::fetchHomeFeed(std::string* outError, std::atomic<bool
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -600,6 +637,10 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError,
             continue;
         }
 
+        if (!jsonNestingOk(resp.body)) {
+            lastErr = "JSON too deep";
+            continue;
+        }
         json_error_t jerr {};
         json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
         if (!root) {
@@ -626,7 +667,10 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError,
 std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std::string* outError,
                                                std::atomic<bool>* cancelFlag) {
     std::vector<Track> results;
-    if (browseId.empty() || browseId.size() > 128) return results;
+    if (browseId.empty() || browseId.size() > 128) {
+        if (outError) *outError = "Invalid playlist id";
+        return results;
+    }
     if (cancelFlag && cancelFlag->load()) {
         if (outError) *outError = "Cancelled";
         return results;
@@ -644,6 +688,10 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -716,17 +764,22 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
                               std::string& outUrl,
                               AudioFormat& outFormat,
                               double& outDurationSec,
-                              std::string& outError) {
+                              std::string& outError,
+                              std::atomic<bool>* cancelFlag = nullptr) {
     std::string payload = "{" + profile.context +
         ",\"videoId\":" + escapeJsonString(videoId) +
         ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
 
-    HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15);
+    HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15, cancelFlag);
     if (!resp.ok()) {
         outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
         return false;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        outError = "JSON too deep";
+        return false;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -854,7 +907,8 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
                                 std::string& outUrl,
                                 AudioFormat& outFormat,
                                 double& outDurationSec,
-                                std::string* outError) {
+                                std::string* outError,
+                                std::atomic<bool>* cancelFlag) {
     if (!isValidVideoId(videoId)) {
         if (outError) *outError = "Invalid videoId";
         return false;
@@ -863,7 +917,7 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
     std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
         std::string err;
-        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err)) {
+        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err, cancelFlag)) {
             return true;
         }
         if (!summary.empty()) summary += "/";
@@ -964,7 +1018,7 @@ bool YtmApi::downloadTrack(Track& track,
         AudioFormat fmt = track.format;
         double dur = track.durationSec;
         std::string resErr;
-        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, resErr)) {
+        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, resErr, cancelFlag)) {
             if (!summary.empty()) summary += "/";
             summary += std::string(profile.tag) + ":" + resErr;
             continue;

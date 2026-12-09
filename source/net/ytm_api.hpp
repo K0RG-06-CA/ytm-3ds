@@ -30,7 +30,8 @@ public:
                                    std::string& outUrl,
                                    AudioFormat& outFormat,
                                    double& outDurationSec,
-                                   std::string* outError = nullptr);
+                                   std::string* outError = nullptr,
+                                   std::atomic<bool>* cancelFlag = nullptr);
 
     // Downloads a YouTube Music track to SD cache (or permanent music folder if savePermanent=true)
     static bool downloadTrack(Track& track,

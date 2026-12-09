@@ -186,10 +186,21 @@ int64_t clampEnd(int64_t start, uint64_t size, bool unknown, int64_t limit) {
     return start + static_cast<int64_t>(size);
 }
 
+typedef __int128 i128_t;
+typedef unsigned __int128 u128_t;
+
 int64_t tcToMs(uint64_t tc, uint64_t scaleNs) {
-    __int128 ms = (static_cast<__int128>(tc) * static_cast<__int128>(scaleNs)) / 1000000;
-    if (ms > INT64_MAX) return INT64_MAX;
+    u128_t ms = (static_cast<u128_t>(tc) * static_cast<u128_t>(scaleNs)) / 1000000u;
+    if (ms > static_cast<u128_t>(INT64_MAX)) return INT64_MAX;
     return static_cast<int64_t>(ms);
+}
+
+int64_t mulDivSat(int64_t a, int64_t b, int64_t d) {
+    if (d == 0) return 0;
+    i128_t v = (static_cast<i128_t>(a) * static_cast<i128_t>(b)) / static_cast<i128_t>(d);
+    if (v > static_cast<i128_t>(INT64_MAX)) return INT64_MAX;
+    if (v < static_cast<i128_t>(INT64_MIN)) return INT64_MIN;
+    return static_cast<int64_t>(v);
 }
 
 } // namespace
@@ -326,7 +337,7 @@ bool WebmOpusDecoder::parseHeader() {
     }
 
     if (m_durationSec > 0.0 && std::isfinite(m_durationSec) &&
-        m_durationSec <= static_cast<double>(INT64_MAX) / 48000.0) {
+        m_durationSec <= static_cast<double>(INT64_MAX / 2) / 48000.0) {
         m_totalFrames = static_cast<int64_t>(m_durationSec * 48000.0);
     } else {
         m_durationSec = 0.0;
@@ -632,7 +643,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
     if (targetFrame < 0) targetFrame = 0;
     if (m_totalFrames > 0 && targetFrame > m_totalFrames) targetFrame = m_totalFrames;
 
-    int64_t targetMs = (targetFrame * 1000LL) / 48000LL;
+    int64_t targetMs = mulDivSat(targetFrame, 1000LL, 48000LL);
 
     // 1. Find the closest already-indexed cluster <= targetMs
     int64_t scanStart = m_firstClusterPos;
@@ -719,7 +730,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
 
     // 3. Advance within the cluster to (targetMs - 80ms) for Opus pre-roll convergence
     int64_t preRollMs = std::max<int64_t>(0, targetMs - 80);
-    int64_t actualFrame = (bestTimeMs * 48000LL) / 1000LL;
+    int64_t actualFrame = mulDivSat(bestTimeMs, 48000LL, 1000LL);
     bool foundBlock = false;
 
     while (tellPos(m_fp) < m_segmentEnd) {
@@ -789,7 +800,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
                         int extraPreSkip = (blockMs <= 0 && m_curClusterTimeMs == 0) ? m_preSkipSamples : 0;
                         m_preSkipRemaining = static_cast<int>(
                             std::min<int64_t>(skipMs * 48LL + extraPreSkip, 48000LL));
-                        actualFrame = (blockMs > targetMs) ? (blockMs * 48LL) : targetFrame;
+                        actualFrame = (blockMs > targetMs) ? mulDivSat(blockMs, 48LL, 1LL) : targetFrame;
                         foundBlock = true;
                         break;
                     }

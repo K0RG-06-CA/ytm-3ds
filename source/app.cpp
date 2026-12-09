@@ -57,8 +57,14 @@ bool App::init() {
         shutdown();
         return false;
     }
-    m_player.init();
-    m_netWorker.start();
+    if (!m_player.init()) {
+        m_statusBanner = "Audio player failed to start";
+        m_statusTimerFrames = 180;
+    }
+    if (!m_netWorker.start()) {
+        m_statusBanner = "Network worker failed to start";
+        m_statusTimerFrames = 180;
+    }
 
     // SD scan runs on the worker thread (R4): run() must reach aptMainLoop()
     // fast so the HOME button stays responsive. Result switches to the SD
@@ -100,8 +106,8 @@ void App::shutdown() {
         m_sleepDisabled = false;
     }
 
-    SdLibrary::saveSettings(m_settings);
     m_player.shutdown();
+    SdLibrary::saveSettings(m_settings);
     m_coverArt.clear();
     if (m_rendererReady) {
         m_renderer.shutdown();
@@ -138,11 +144,12 @@ void App::aptHookCallback(APT_HookType hook, void* param) {
 
 void App::processAptSuspend() {
     if (m_aptSuspendPending.exchange(false)) {
-        m_netWorker.cancelAll();
-        m_loginPortal.stop();
+        // Silence audio first; network/portal stops may take longer.
         if (m_player.isPlaying() && !m_player.isPaused()) {
             m_player.setPaused(true);
         }
+        m_netWorker.cancelAll();
+        m_loginPortal.stop();
         if (m_backlightsOff) {
             setBacklightsOff(false);
         }
@@ -382,6 +389,13 @@ void App::pollWorkerResults() {
                 setCacheSizeLabel(res.cacheBytes);
                 break;
 
+            case NetJobType::ClearCache:
+                m_cacheDirty = true;
+                m_statusBanner = "Cleared " + std::to_string(res.savedCount) + " cached files from SD";
+                m_statusTimerFrames = 180;
+                refreshCacheSizeLabel();
+                break;
+
             default:
                 break;
         }
@@ -411,6 +425,7 @@ void App::startLoginPortal() {
 }
 
 void App::signOutAccount() {
+    m_netWorker.cancelAll();
     m_loginPortal.stop();
     YtmAuth::signOut();
     m_playlists.clear();
@@ -524,6 +539,7 @@ void App::run() {
         rs.loginPortalActive = m_loginPortal.isRunning();
         rs.loginPortalUrl = m_loginPortal.url();
         rs.loginPortalPin = m_loginPortal.pin();
+        rs.loginPortalRemainingSec = m_loginPortal.secondsRemaining();
         rs.wifiConnected = m_wifiConnected;
         rs.batteryPercent = m_batteryPercent;
         rs.charging = m_charging;
@@ -845,11 +861,11 @@ void App::activateSelectedItem() {
             case 9: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
             case 10: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
             case 11: {
-                int n = SdLibrary::clearCache();
-                m_cacheDirty = true;
-                refreshCacheSizeLabel();
-                m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
-                m_statusTimerFrames = 180;
+                NetJob job;
+                job.type = NetJobType::ClearCache;
+                m_netWorker.enqueue(std::move(job));
+                m_statusBanner = "Clearing cache...";
+                m_statusTimerFrames = 150;
                 return;
             }
             default: break;
@@ -916,6 +932,10 @@ void App::playTrack(Track track) {
         job.type = NetJobType::StreamTrack;
         job.track = track;
         m_activeStreamSeq = m_netWorker.enqueue(std::move(job));
+        if (m_activeStreamSeq == 0) {
+            m_statusBanner = "Could not queue stream (worker busy/off)";
+            m_statusTimerFrames = 180;
+        }
         return;
     }
 

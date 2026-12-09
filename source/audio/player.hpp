@@ -39,9 +39,12 @@ public:
 private:
     static void threadEntry(void* arg);
     void decodeLoop();
-    void stopLocked();
+    void requestStopLocked();
+    void finishStopLocked();
     void updateVisualizer(const int16_t* samples, size_t stereoFrames);
 
+    // Lifecycle flags below are main-thread-only (init/shutdown/playFile/stop
+    // all run on the main thread); the decode thread touches only atomics.
     bool m_initialized = false;
     bool m_ndspReady = false;
     bool m_mpg123Ready = false;

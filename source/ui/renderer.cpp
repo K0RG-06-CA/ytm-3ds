@@ -53,47 +53,6 @@ u32 readableTextOn(u32 bg) {
     return lum > 0.42f ? C2D_Color32(0x10, 0x10, 0x10, 0xFF) : C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF);
 }
 
-float estimateTextWidth(const std::string& s, float scale) {
-    float em = 32.0f * scale;
-    float w = 0.0f;
-    size_t i = 0;
-    while (i < s.size()) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            if (c == ' ') w += 0.28f * em;
-            else if ((c >= 'A' && c <= 'Z') || c == 'W' || c == 'M') w += 0.66f * em;
-            else w += 0.52f * em;
-            ++i;
-        } else {
-            size_t len = (c >= 0xF0) ? 4u : (c >= 0xE0) ? 3u : (c >= 0xC0) ? 2u : 1u;
-            w += ((len >= 3) ? 0.98f : 0.55f) * em;
-            i += len;
-        }
-    }
-    return w;
-}
-
-std::string fitByWidth(const std::string& s, float scale, float maxW) {
-    if (estimateTextWidth(s, scale) <= maxW) return s;
-    const std::string ellipsis = "...";
-    float ellW = estimateTextWidth(ellipsis, scale);
-    std::string out;
-    size_t i = 0;
-    float w = ellW;
-    while (i < s.size()) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        size_t len = (c < 0x80) ? 1u : (c >= 0xF0) ? 4u : (c >= 0xE0) ? 3u : (c >= 0xC0) ? 2u : 1u;
-        if (i + len > s.size()) break;
-        std::string piece = s.substr(i, len);
-        float pw = estimateTextWidth(piece, scale);
-        if (w + pw > maxW) break;
-        out += piece;
-        w += pw;
-        i += len;
-    }
-    return out + ellipsis;
-}
-
 const char* formatBadge(const Track& tr) {
     if (tr.source == TrackSource::LocalSD) {
         switch (tr.format) {
@@ -155,8 +114,10 @@ bool Renderer::init() {
     m_topTarget = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     m_botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     m_textBuf = C2D_TextBufNew(4096);
+    m_measureBuf = C2D_TextBufNew(512);
     if (!m_topTarget || !m_botTarget || !m_textBuf) {
         if (m_textBuf) { C2D_TextBufDelete(m_textBuf); m_textBuf = nullptr; }
+        if (m_measureBuf) { C2D_TextBufDelete(m_measureBuf); m_measureBuf = nullptr; }
         m_topTarget = nullptr;
         m_botTarget = nullptr;
         C2D_Fini();
@@ -176,6 +137,7 @@ bool Renderer::init() {
         m_aeroSheet = nullptr;
         if (m_systemFont) { C2D_FontFree(m_systemFont); m_systemFont = nullptr; }
         if (m_textBuf) { C2D_TextBufDelete(m_textBuf); m_textBuf = nullptr; }
+        if (m_measureBuf) { C2D_TextBufDelete(m_measureBuf); m_measureBuf = nullptr; }
         m_topTarget = nullptr;
         m_botTarget = nullptr;
         C2D_Fini();
@@ -206,6 +168,10 @@ void Renderer::shutdown() {
         C2D_TextBufDelete(m_textBuf);
         m_textBuf = nullptr;
     }
+    if (m_measureBuf) {
+        C2D_TextBufDelete(m_measureBuf);
+        m_measureBuf = nullptr;
+    }
     if (m_systemFont) {
         C2D_FontFree(m_systemFont);
         m_systemFont = nullptr;
@@ -220,15 +186,33 @@ void Renderer::shutdown() {
 void Renderer::ensureAeroWallpaper(AeroWallpaper wp) {
     int want = static_cast<int>(wp);
     if (m_loadedWallpaper == want) return;
-    if (m_aeroBgSheet) {
-        C2D_SpriteSheetFree(m_aeroBgSheet);
-        m_aeroBgSheet = nullptr;
-    }
-    m_loadedWallpaper = want;
+    if (m_attemptedWallpaper == want) return; // failed once; keep previous sheet
     const char* path = "romfs:/gfx/aero_bg_aurora.t3x";
     if (wp == AeroWallpaper::AsadalWater) path = "romfs:/gfx/aero_bg_asadal_water.t3x";
     else if (wp == AeroWallpaper::AsadalEco) path = "romfs:/gfx/aero_bg_asadal_eco.t3x";
-    m_aeroBgSheet = C2D_SpriteSheetLoad(path);
+    C2D_SpriteSheet sheet = C2D_SpriteSheetLoad(path);
+    if (!sheet || C2D_SpriteSheetCount(sheet) < 2) {
+        if (sheet) C2D_SpriteSheetFree(sheet);
+        m_attemptedWallpaper = want;
+        return;
+    }
+    // Sprite 0 must be the 400x240 top screen, sprite 1 the 320x240 bottom
+    // screen. A swapped packing order fails loudly here instead of
+    // stretching one screen's art across the other.
+    C2D_Image topImg = C2D_SpriteSheetGetImage(sheet, 0);
+    C2D_Image botImg = C2D_SpriteSheetGetImage(sheet, 1);
+    bool dimsOk = topImg.subtex && botImg.subtex &&
+                  topImg.subtex->width == 400 && topImg.subtex->height == 240 &&
+                  botImg.subtex->width == 320 && botImg.subtex->height == 240;
+    if (!dimsOk) {
+        C2D_SpriteSheetFree(sheet);
+        m_attemptedWallpaper = want;
+        return;
+    }
+    if (m_aeroBgSheet) C2D_SpriteSheetFree(m_aeroBgSheet);
+    m_aeroBgSheet = sheet;
+    m_loadedWallpaper = want;
+    m_attemptedWallpaper = -1;
 }
 
 void Renderer::drawText(float x, float y, float scale, u32 color, const std::string& text) {
@@ -236,7 +220,7 @@ void Renderer::drawText(float x, float y, float scale, u32 color, const std::str
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.72f, scale, scale, color);
 }
 
@@ -245,7 +229,7 @@ void Renderer::drawTextRight(float rightX, float y, float scale, u32 color, cons
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     float w = 0.0f, h = 0.0f;
     C2D_TextGetDimensions(&t, scale, scale, &w, &h);
     C2D_DrawText(&t, C2D_WithColor, rightX - w, y, 0.72f, scale, scale, color);
@@ -256,7 +240,7 @@ void Renderer::drawTextCentered(float centerX, float y, float scale, u32 color, 
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     float w = 0.0f, h = 0.0f;
     C2D_TextGetDimensions(&t, scale, scale, &w, &h);
     C2D_DrawText(&t, C2D_WithColor, centerX - w * 0.5f, y, 0.72f, scale, scale, color);
@@ -267,7 +251,7 @@ void Renderer::drawTextGlass(float x, float y, float scale, const std::string& t
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     C2D_DrawText(&t, C2D_WithColor, x, y + 1.0f, 0.71f, scale, scale, AERO_TEXT_SHADOW);
     C2D_DrawText(&t, C2D_WithColor, x, y, 0.72f, scale, scale, AERO_TEXT_GLASS);
 }
@@ -277,7 +261,7 @@ void Renderer::drawTextGlassRight(float rightX, float y, float scale, const std:
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     float w = 0.0f, h = 0.0f;
     C2D_TextGetDimensions(&t, scale, scale, &w, &h);
     C2D_DrawText(&t, C2D_WithColor, rightX - w, y + 1.0f, 0.71f, scale, scale, AERO_TEXT_SHADOW);
@@ -289,7 +273,7 @@ void Renderer::drawTextGlassCentered(float centerX, float y, float scale, const 
     C2D_Text t;
     bool parsedOk = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str())
                                  : C2D_TextParse(&t, m_textBuf, text.c_str());
-    if (!parsedOk) return;
+    if (!parsedOk) { ++m_textDrops; return; }
     float w = 0.0f, h = 0.0f;
     C2D_TextGetDimensions(&t, scale, scale, &w, &h);
     float x = centerX - w * 0.5f;
@@ -377,26 +361,79 @@ void Renderer::drawAeroSpriteClippedBottom(size_t idx, float x, float y, float z
     C2D_DrawImageAt(clippedImg, x, y + (h - clippedH), z, nullptr, sx, sy);
 }
 
-std::string Renderer::truncate(const std::string& s, size_t maxChars) {
-    // UTF-8 codepoint-aware truncation (never splits multi-byte sequences mid-character)
-    size_t codepoints = 0;
-    size_t cutByte = s.size();
-    size_t target = (maxChars > 2) ? (maxChars - 2) : maxChars;
-    bool cutRecorded = false;
+namespace {
 
-    for (size_t i = 0; i < s.size(); ++i) {
-        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) {
-            if (codepoints == target && !cutRecorded) {
-                cutByte = i;
-                cutRecorded = true;
-            }
-            ++codepoints;
-            if (codepoints > maxChars) {
-                return (maxChars > 2) ? (s.substr(0, cutByte) + "..") : s.substr(0, cutByte);
-            }
-        }
+size_t utf8Len(unsigned char c) {
+    return (c < 0x80) ? 1u : (c >= 0xF0) ? 4u : (c >= 0xE0) ? 3u : (c >= 0xC0) ? 2u : 1u;
+}
+
+size_t countCodepoints(const std::string& s) {
+    size_t n = 0;
+    for (size_t i = 0; i < s.size();) {
+        size_t len = utf8Len(static_cast<unsigned char>(s[i]));
+        if (i + len > s.size()) len = 1;
+        ++n;
+        i += len;
     }
-    return s;
+    return n;
+}
+
+std::string takeCodepoints(const std::string& s, size_t count) {
+    size_t i = 0;
+    size_t taken = 0;
+    while (i < s.size() && taken < count) {
+        size_t len = utf8Len(static_cast<unsigned char>(s[i]));
+        if (i + len > s.size()) len = 1;
+        i += len;
+        ++taken;
+    }
+    return s.substr(0, i);
+}
+
+} // namespace
+
+float Renderer::measureTextWidth(const std::string& s, float scale) {
+    if (s.empty()) return 0.0f;
+    C2D_TextBuf buf = m_measureBuf ? m_measureBuf : m_textBuf;
+    if (!buf) return 0.0f;
+    C2D_TextBufClear(buf);
+    C2D_Text t;
+    bool ok = m_systemFont ? C2D_TextFontParse(&t, m_systemFont, buf, s.c_str())
+                           : C2D_TextParse(&t, buf, s.c_str());
+    if (!ok) {
+        ++m_textDrops;
+        return 1e9f;
+    }
+    float w = 0.0f, h = 0.0f;
+    C2D_TextGetDimensions(&t, scale, scale, &w, &h);
+    return w;
+}
+
+std::string Renderer::fitText(const std::string& text, float scale, float maxW) {
+    if (text.empty() || maxW <= 0.0f) return text;
+    float w = measureTextWidth(text, scale);
+    if (w <= maxW) return text;
+    size_t totalCp = countCodepoints(text);
+    size_t keep = (w > 0.0f) ? static_cast<size_t>((static_cast<double>(totalCp) * maxW) / w) : totalCp;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (keep > totalCp) keep = totalCp;
+        std::string cand = (keep > 0) ? takeCodepoints(text, keep) + "..." : std::string("...");
+        float cw = measureTextWidth(cand, scale);
+        if (cw <= maxW) return cand;
+        if (keep == 0) break;
+        size_t next = static_cast<size_t>((static_cast<double>(keep) * maxW) / cw);
+        if (next >= keep) next = keep - 1;
+        keep = next;
+    }
+    return "...";
+}
+
+std::string Renderer::fitTextFull(const std::string& text, float scale, float maxW, float& outScale) {
+    outScale = scale;
+    while (outScale > 0.30f && measureTextWidth(text, outScale) > maxW) {
+        outScale -= 0.04f;
+    }
+    return text;
 }
 
 std::string Renderer::formatTime(double sec) {
@@ -451,7 +488,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
     drawAeroSprite(aero_top_status_bar_idx, 0.0f, 0.0f, 0.20f, TOP_WIDTH, 24.0f);
     drawAeroSprite(aero_ico_note_idx, 8.0f, 5.5f, 0.30f, 13.0f, 13.0f);
     std::string modeLabel = state.showLyrics ? "YTM-3DS  •  Lyrics" : "YTM-3DS  •  Now Playing";
-    drawTextGlass(25.0f, 5.0f, FONT_CAPTION, modeLabel);
+    drawText(25.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, modeLabel);
 
     time_t now = time(nullptr);
     long curMin = static_cast<long>(now / 60);
@@ -467,16 +504,20 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
     snprintf(batBuf, sizeof(batBuf), "%d%%%s", batPct, state.charging ? "+" : "");
 
     if (state.wifiConnected && !state.settings.offlineOnly) {
+        C2D_DrawCircleSolid(281.0f, 12.0f, 0.29f, 11.0f, C2D_Color32(0x08, 0x18, 0x28, 0xB0));
         drawAeroSprite(aero_ico_wifi_idx, 274.0f, 5.0f, 0.30f, 14.0f, 14.0f);
+        if (!state.settings.proxyUrl.empty()) {
+            drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "PROXY");
+        }
     } else if (state.settings.offlineOnly) {
-        drawTextGlass(224.0f, 6.0f, FONT_MICRO, "SD-ONLY");
+        drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "SD-ONLY");
     } else {
-        drawTextGlass(224.0f, 6.0f, FONT_MICRO, "NO NET");
+        drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "NO NET");
     }
-    drawTextGlassRight(334.0f, 5.0f, FONT_CAPTION, m_cachedClock);
+    drawTextRight(334.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, m_cachedClock);
     drawAeroSpriteClippedLeft(aero_ico_battery_idx, 339.0f, 5.5f, 0.30f, 20.0f, 13.0f,
                               static_cast<float>(batPct) / 100.0f);
-    drawTextGlassRight(395.0f, 5.0f, FONT_CAPTION, batBuf);
+    drawTextRight(395.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, batBuf);
 
     // 2. Translucent Aero Glass Main Stage Card (384x180 + drop shadow + high-readability frost backing)
     drawAeroSprite(aero_top_glass_card_shadow_idx, 6.0f, 27.0f, 0.22f, 392.0f, 186.0f);
@@ -493,7 +534,9 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         drawText(152.0f, 84.0f, FONT_CAPTION, AERO_ACCENT_BLUE, "sdmc:/3ds/ytm-3ds/music/");
         drawText(152.0f, 106.0f, FONT_CAPTION, AERO_TEXT_MUTED, "Or open Search / Library on");
         drawText(152.0f, 122.0f, FONT_CAPTION, AERO_TEXT_MUTED, "the bottom touchscreen.");
-        drawText(152.0f, 142.0f, FONT_MICRO, AERO_TEXT_MUTED, "Close 3DS / 2DS lid for Pocket Mode.");
+        if (state.statusBanner.empty()) {
+            drawText(152.0f, 136.0f, FONT_MICRO, AERO_TEXT_MUTED, "Close 3DS / 2DS lid for Pocket Mode.");
+        }
     } else if (state.showLyrics) {
         const Track& tr = *state.currentTrack;
 
@@ -512,9 +555,9 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
             drawAeroSprite(aero_cover_oxygen_disc_idx, 20.0f, 35.0f, 0.36f, 20.0f, 20.0f);
         }
         drawText(46.0f, 38.0f, FONT_SUBTITLE, AERO_TEXT_PRIMARY,
-                 truncate(tr.title + " - " + tr.artist, 30));
+                 fitText(tr.title + " - " + tr.artist, FONT_SUBTITLE, 260.0f));
         drawAeroSprite(aero_pill_badge_green_idx, 314.0f, 37.0f, 0.35f, 66.0f, 16.0f);
-        drawTextGlassCentered(347.0f, 39.0f, FONT_MICRO, "LRC SYNC");
+        drawTextCentered(347.0f, 39.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "LRC SYNC");
         C2D_DrawRectSolid(20.0f, 59.0f, 0.32f, 360.0f, 1.0f, AERO_ROW_DIVIDER);
 
         if (!state.currentLyrics || state.currentLyrics->empty()) {
@@ -546,10 +589,10 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
                 if (isCurrent) {
                     drawAeroSprite(aero_lyrics_active_pill_idx, 22.0f, slotY[slot] - 4.0f, 0.35f, 356.0f, 32.0f);
                     drawText(32.0f, slotY[slot] + 2.0f, FONT_LYRIC_NOW, AERO_TEXT_PRIMARY,
-                             truncate(lyrics[idx].text, 33));
+                              fitText(lyrics[idx].text, FONT_LYRIC_NOW, 340.0f));
                 } else {
                     drawText(32.0f, slotY[slot] + 2.0f, FONT_SUBTITLE, AERO_TEXT_MUTED,
-                             truncate(lyrics[idx].text, 38));
+                              fitText(lyrics[idx].text, FONT_SUBTITLE, 340.0f));
                 }
             }
         }
@@ -577,18 +620,15 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
 
         // Right-Side Track Metadata
         float metaX = 152.0f;
-        drawText(metaX, 35.0f, FONT_TITLE_LG, AERO_TEXT_PRIMARY, fitByWidth(tr.title, FONT_TITLE_LG, 228.0f));
-        drawText(metaX, 57.0f, FONT_ROW_TITLE, AERO_TEXT_SECOND, fitByWidth(tr.artist, FONT_ROW_TITLE, 228.0f));
-        drawText(metaX, 75.0f, FONT_CAPTION, AERO_TEXT_MUTED, truncate(tr.album, 28));
+        drawText(metaX, 35.0f, FONT_TITLE_LG, AERO_TEXT_PRIMARY, fitText(tr.title, FONT_TITLE_LG, 228.0f));
+        drawText(metaX, 57.0f, FONT_ROW_TITLE, AERO_TEXT_SECOND, fitText(tr.artist, FONT_ROW_TITLE, 228.0f));
+        drawText(metaX, 75.0f, FONT_CAPTION, AERO_TEXT_MUTED, fitText(tr.album, FONT_CAPTION, 228.0f));
 
         // Glossy Source Pill Badge (SD Green / YTM Blue) + Queue Position / Modes
         bool isSd = (tr.source == TrackSource::LocalSD);
         drawAeroSprite(isSd ? aero_pill_badge_green_idx : aero_pill_badge_blue_idx,
                        metaX, 92.0f, 0.35f, 82.0f, 17.0f);
-        drawTextCentered(metaX + 41.0f, 94.0f, FONT_MICRO,
-                         readableTextOn(isSd ? C2D_Color32(0x2E, 0xB0, 0x3A, 0xFF)
-                                             : C2D_Color32(0x1E, 0x6F, 0xC9, 0xFF)),
-                         formatBadge(tr));
+        drawTextCentered(metaX + 41.0f, 94.0f, FONT_MICRO, AERO_TEXT_PRIMARY, formatBadge(tr));
 
         std::string extraMeta;
         if (state.queueIndex >= 0 && state.queueCount > 0) {
@@ -598,7 +638,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         if (state.settings.repeat == RepeatMode::One) extraMeta += " • REP1";
         else if (state.settings.repeat == RepeatMode::All) extraMeta += " • REP";
         if (!extraMeta.empty()) {
-            drawText(metaX + 88.0f, 94.5f, FONT_MICRO, AERO_TEXT_MUTED, truncate(extraMeta, 19));
+            drawText(metaX + 88.0f, 94.5f, FONT_MICRO, AERO_TEXT_MUTED, fitText(extraMeta, FONT_MICRO, 140.0f));
         }
 
         // Live 7-Band Luminous Windows 7 Green/Aqua Glossy Equalizer (Real PNG Bars + Floating Peaks!)
@@ -626,10 +666,10 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         if (state.bannerIsError) {
             C2D_DrawRectSolid(20.0f, 144.0f, 0.55f, 360.0f, 22.0f, COLOR_ERROR);
             drawText(28.0f, 147.0f, FONT_CAPTION, C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF),
-                     "! " + truncate(state.statusBanner, 52));
+                     "! " + fitText(state.statusBanner, FONT_CAPTION, 330.0f));
         } else {
             drawAeroSprite(aero_lyrics_active_pill_idx, 20.0f, 144.0f, 0.55f, 360.0f, 22.0f);
-            drawText(28.0f, 147.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, truncate(state.statusBanner, 54));
+            drawText(28.0f, 147.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, fitText(state.statusBanner, FONT_CAPTION, 344.0f));
         }
     }
 
@@ -647,7 +687,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
     }
 
     drawText(22.0f, 185.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, formatTime(state.elapsedSec));
-    std::string stateStr = (state.busy && !(state.playing && !state.paused)) ? "Buffering"
+    std::string stateStr = state.busy ? "Buffering"
         : !state.hasTrack ? "Idle"
         : (state.playing && !state.paused) ? "Playing" : "Paused";
     if (state.signedIn) stateStr += "  •  Google Sync";
@@ -660,7 +700,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
                        GLYPH_A + " Play  " +
                        GLYPH_L + "/" + GLYPH_R + " Skip  " +
                        "SEL Pocket";
-    drawTextGlassCentered(TOP_WIDTH * 0.5f, 221.0f, FONT_CAPTION, hint);
+    drawTextCentered(TOP_WIDTH * 0.5f, 221.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, hint);
 }
 
 void Renderer::renderBottomScreenAero(const RenderState& state) {
@@ -676,9 +716,9 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         bool active = (i == activeIdx);
         float tx = 2.0f + i * 53.0f;
         drawAeroSprite(active ? aero_tab_active_idx : aero_tab_inactive_idx,
-                       tx, 1.5f, 0.26f, 51.0f, 27.0f);
+                       tx, 1.0f, 0.26f, 51.0f, 28.0f);
         if (active) {
-            drawTextGlassCentered(tx + 25.5f, 8.5f, FONT_MICRO, kAeroTabs[i]);
+            drawTextCentered(tx + 25.5f, 8.5f, FONT_MICRO, AERO_TEXT_PRIMARY, kAeroTabs[i]);
         } else {
             drawTextCentered(tx + 25.5f, 8.5f, FONT_MICRO, AERO_TEXT_SECOND, kAeroTabs[i]);
         }
@@ -718,7 +758,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             {"Wallpaper", "Aurora / Asadal", wallpaperNameFor(state.settings.wallpaper), false, true},
             {"Google Auth", state.signedIn ? "Press A to sign out" : "Press A for Wi-Fi Setup",
              state.signedIn ? "SIGN OUT" : "SIGN IN", false, state.signedIn},
-            {"Stream Proxy", hasProxy ? truncate(state.settings.proxyUrl, 30) : "Press A to set via Wi-Fi",
+            {"Stream Proxy", hasProxy ? fitText(state.settings.proxyUrl, FONT_MICRO, 140.0f) : "Press A to set via Wi-Fi",
              hasProxy ? "SET" : "OFF", false, hasProxy},
             {"AuthUser Idx", "Brand / 2nd Google acct", std::to_string(state.settings.authUser), false, state.settings.authUser > 0},
             {"Pocket Mode", "Play with lid closed", state.settings.pocketModeEnabled ? "ON" : "OFF", true, state.settings.pocketModeEnabled},
@@ -727,7 +767,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             {"Shuffle", "Randomize queue", state.settings.shuffle ? "ON" : "OFF", true, state.settings.shuffle},
             {"Repeat", "Off / All / One", repeatStr, false, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent", "Metro highlight color", accentNameForIndex(state.settings.accentIndex), false, true},
-            {"Clear Cache", "YTM-3DS v1.1.0", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false, false}
+            {"Clear Cache", "YTM-3DS v1.1.0", state.cacheSizeLabel.empty() ? "CLEAR" : fitText(state.cacheSizeLabel, FONT_MICRO, 110.0f), false, false}
         };
         totalItems = 12;
 
@@ -755,11 +795,20 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Wi-Fi Setup Ready");
             drawText(16.0f, 70.0f, FONT_CAPTION, AERO_TEXT_SECOND, "1. Open on phone or PC (same Wi-Fi):");
             C2D_DrawRectSolid(12.0f, 88.0f, 0.28f, 296.0f, 24.0f, C2D_Color32(0xFF, 0xFF, 0xFF, 0xE6));
-            drawTextCentered(160.0f, 92.0f, FONT_ROW_TITLE, AERO_ACCENT_BLUE,
-                             fitByWidth(state.loginPortalUrl, FONT_ROW_TITLE, 288.0f));
+            float urlScale = FONT_ROW_TITLE;
+            std::string fullUrl = fitTextFull(state.loginPortalUrl, FONT_ROW_TITLE, 288.0f, urlScale);
+            drawTextCentered(160.0f, 92.0f, urlScale, AERO_ACCENT_BLUE, fullUrl);
             drawTextCentered(160.0f, 118.0f, FONT_TITLE_LG, AERO_ACCENT_GREEN, "PIN " + state.loginPortalPin);
-            drawText(16.0f, 148.0f, FONT_CAPTION, AERO_TEXT_MUTED,
-                     std::string("Press ") + GLYPH_B + " to cancel (3 min timeout)");
+            {
+                std::string cancelText = std::string("Press ") + GLYPH_B + " to cancel";
+                if (state.loginPortalRemainingSec > 0.0) {
+                    int rem = static_cast<int>(state.loginPortalRemainingSec);
+                    char remBuf[24];
+                    snprintf(remBuf, sizeof(remBuf), " (%d:%02d left)", rem / 60, rem % 60);
+                    cancelText += remBuf;
+                }
+                drawText(16.0f, 148.0f, FONT_CAPTION, AERO_TEXT_MUTED, cancelText);
+            }
         } else if (!state.signedIn) {
             drawAeroSprite(aero_ico_wifi_idx, 16.0f, 44.0f, 0.34f, 18.0f, 18.0f);
             drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Sign In to YouTube Music");
@@ -786,9 +835,9 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
                     drawAeroRow(ry, sel);
 
                     drawAeroSprite(aero_ico_folder_idx, 16.0f, ry + 9.0f, 0.34f, 16.0f, 16.0f);
-                    drawText(38.0f, ry + 3.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, truncate(pl.title, 18));
+                    drawText(38.0f, ry + 3.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, fitText(pl.title, FONT_ROW_TITLE, 200.0f));
                     drawText(38.0f, ry + 19.0f, FONT_MICRO, AERO_TEXT_MUTED,
-                             truncate(pl.subtitle.empty() ? "Playlist" : pl.subtitle, 22));
+                             fitText(pl.subtitle.empty() ? "Playlist" : pl.subtitle, FONT_MICRO, 200.0f));
                     drawTextRight(286.0f, ry + 10.0f, FONT_MICRO, AERO_ACCENT_BLUE,
                                   std::string(GLYPH_X) + " DL");
                 }
@@ -801,7 +850,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             drawAeroSprite(aero_ico_search_idx, 18.0f, 44.0f, 0.34f, 14.0f, 14.0f);
             std::string boxText = state.searchQuery.empty()
                 ? (std::string("Tap or ") + GLYPH_X + " to search...")
-                : ("Search: " + truncate(state.searchQuery, 20));
+                : ("Search: " + fitText(state.searchQuery, FONT_CAPTION, 200.0f));
             drawText(37.0f, 43.0f, FONT_CAPTION,
                      state.searchQuery.empty() ? AERO_TEXT_MUTED : AERO_TEXT_PRIMARY, boxText);
             listStartY = AERO_LIST_SUB_Y;
@@ -812,7 +861,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             drawAeroSprite(aero_row_selected_idx, 12.0f, 38.0f, 0.30f, 282.0f, 26.0f);
             drawAeroSprite(aero_ico_folder_idx, 18.0f, 44.0f, 0.34f, 14.0f, 14.0f);
             drawText(37.0f, 43.0f, FONT_CAPTION, AERO_ACCENT_BLUE,
-                     "← " + truncate(state.openPlaylistTitle, 17));
+                     "← " + fitText(state.openPlaylistTitle, FONT_CAPTION, 200.0f));
             drawTextRight(286.0f, 44.0f, FONT_MICRO, AERO_TEXT_MUTED, std::string(GLYPH_B) + " Back");
             listStartY = AERO_LIST_SUB_Y;
             visRows = AERO_SUB_ROWS;
@@ -851,9 +900,9 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
                 std::string titleStr = (isNow && state.playing && !state.paused ? "▶ " : "") + item.title;
                 drawText(38.0f, ry + 3.0f, FONT_ROW_TITLE,
                          isNow ? AERO_ACCENT_BLUE : AERO_TEXT_PRIMARY,
-                         fitByWidth(titleStr, FONT_ROW_TITLE, 200.0f));
+                         fitText(titleStr, FONT_ROW_TITLE, 200.0f));
                 drawText(38.0f, ry + 19.0f, FONT_MICRO, AERO_TEXT_MUTED,
-                         fitByWidth(item.artist + " • " + formatBadge(item), FONT_MICRO, 200.0f));
+                         fitText(item.artist + " • " + formatBadge(item), FONT_MICRO, 200.0f));
 
                 std::string durStr = (item.durationSec > 0.0) ? formatTime(item.durationSec)
                                                               : (item.cached ? "SD" : "NET");
@@ -878,13 +927,13 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
     float cy = barTop + BOT_APPBAR_H * 0.5f;
     drawAeroSprite(aero_bot_transport_bar_idx, 0.0f, barTop, 0.25f, BOT_WIDTH, BOT_APPBAR_H);
 
-    drawAeroSpriteCentered(aero_btn_prev_idx, 52.0f, cy, 0.55f, 34.0f);
+    drawAeroSpriteCentered(aero_btn_prev_idx, 52.0f, cy, 0.55f, 38.0f);
     // Primary glowing WMP 11/12 Play/Pause orb protruding 2px proud of the command bar!
     drawAeroSpriteCentered((state.playing && !state.paused) ? aero_btn_pause_idx : aero_btn_play_idx,
-                           128.0f, cy - 2.0f, 0.60f, 42.0f);
-    drawAeroSpriteCentered(aero_btn_next_idx, 204.0f, cy, 0.55f, 34.0f);
+                           128.0f, cy - 2.0f, 0.60f, 44.0f);
+    drawAeroSpriteCentered(aero_btn_next_idx, 204.0f, cy, 0.55f, 38.0f);
     drawAeroSpriteCentered(state.sleepTimerActive ? aero_btn_sleep_on_idx : aero_btn_sleep_idx,
-                           274.0f, cy, 0.55f, 34.0f);
+                           274.0f, cy, 0.55f, 38.0f);
 }
 
 // ============================================================================
@@ -902,16 +951,19 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
 
     int batPct = std::min(100, std::max(0, state.batteryPercent));
     char statusRight[80];
-    snprintf(statusRight, sizeof(statusRight), "%s%s  %s  %d%%%s  %s",
+    snprintf(statusRight, sizeof(statusRight), "%s%s  %s%s  %d%%%s  %s",
              state.signedIn ? "ACCT  " : "",
              state.settings.pocketModeEnabled ? "POCKET" : "",
              state.settings.offlineOnly ? "SD-ONLY" : (state.wifiConnected ? "WI-FI" : "NO NET"),
+             (!state.settings.proxyUrl.empty() && state.wifiConnected && !state.settings.offlineOnly) ? "  PROXY" : "",
              batPct,
              state.charging ? "+" : "",
              clockBuf);
     drawTextRight(TOP_WIDTH - 14.0f, 7.0f, FONT_CAPTION, COLOR_TEXT_MUTED, statusRight);
-    if (state.busy && !(state.playing && !state.paused)) {
-        drawTextCentered(TOP_WIDTH * 0.5f, 7.0f, FONT_CAPTION, COLOR_WARNING, "Buffering...");
+    if (state.busy) {
+        drawText(14.0f, 26.0f, FONT_CAPTION, COLOR_WARNING, "Buffering...");
+    } else if (state.hasTrack && state.paused && !state.playing) {
+        drawText(14.0f, 26.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "Paused");
     }
 
     if (!state.hasTrack || !state.currentTrack) {
@@ -919,17 +971,18 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
         drawText(28.0f, 50.0f, FONT_TITLE_LG, COLOR_TEXT_PRIMARY, "ready to play");
         drawText(28.0f, 82.0f, FONT_SUBTITLE, COLOR_TEXT_SECOND, "Drop MP3 / Opus / WAV files in:");
         drawText(28.0f, 102.0f, FONT_SUBTITLE, accent, "sdmc:/3ds/ytm-3ds/music/");
-        drawText(28.0f, 126.0f, FONT_SUBTITLE, COLOR_TEXT_MUTED, "Or open Search / Library to stream YouTube Music.");
-        drawText(28.0f, 148.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
+        drawText(28.0f, 120.0f, FONT_SUBTITLE, COLOR_TEXT_MUTED, "Or open Search / Library to stream");
+        drawText(28.0f, 138.0f, FONT_SUBTITLE, COLOR_TEXT_MUTED, "YouTube Music.");
+        drawText(28.0f, 158.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
                  "Close your 2DS XL lid anytime while playing for pocket MP3 mode.");
     } else if (state.showLyrics) {
         drawText(16.0f, 36.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                 "LYRICS  —  " + truncate(state.currentTrack->title, 36));
+                  "LYRICS  —  " + fitText(state.currentTrack->title, FONT_CAPTION, 300.0f));
         if (!state.currentLyrics || state.currentLyrics->empty()) {
             C2D_DrawRectSolid(16.0f, 92.0f, 0.3f, 3.0f, 46.0f, accent);
             drawText(28.0f, 94.0f, FONT_ROW_TITLE, COLOR_TEXT_SECOND, "No synced lyrics found");
-            drawText(28.0f, 118.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                     "Place a matching .lrc file on SD or connect to Wi-Fi for LRCLib.");
+            drawText(28.0f, 116.0f, FONT_CAPTION, COLOR_TEXT_MUTED, "Place a matching .lrc file on SD");
+            drawText(28.0f, 134.0f, FONT_CAPTION, COLOR_TEXT_MUTED, "or connect to Wi-Fi for LRCLib.");
         } else {
             const auto& lyrics = *state.currentLyrics;
             int activeIdx = 0;
@@ -946,10 +999,10 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
                 if (isCurrent) {
                     C2D_DrawRectSolid(16.0f, yPositions[slot] + 1.0f, 0.35f, 3.0f, 20.0f, accent);
                     drawText(26.0f, yPositions[slot], FONT_LYRIC_NOW, COLOR_TEXT_PRIMARY,
-                             truncate(lyrics[idx].text, 36));
+                              fitText(lyrics[idx].text, FONT_LYRIC_NOW, 360.0f));
                 } else {
                     drawText(26.0f, yPositions[slot], FONT_SUBTITLE, COLOR_TEXT_MUTED,
-                             truncate(lyrics[idx].text, 44));
+                              fitText(lyrics[idx].text, FONT_SUBTITLE, 360.0f));
                 }
             }
         }
@@ -980,9 +1033,9 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
         if (state.settings.repeat == RepeatMode::One) npHeader += "  •  REP 1";
         else if (state.settings.repeat == RepeatMode::All) npHeader += "  •  REP";
         drawText(metaX, 44.0f, FONT_CAPTION, COLOR_TEXT_MUTED, npHeader);
-        drawText(metaX, 60.0f, FONT_TITLE_LG, COLOR_TEXT_PRIMARY, fitByWidth(tr.title, FONT_TITLE_LG, 254.0f));
-        drawText(metaX, 88.0f, FONT_ROW_TITLE, COLOR_TEXT_SECOND, fitByWidth(tr.artist, FONT_ROW_TITLE, 254.0f));
-        drawText(metaX, 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED, truncate(tr.album, 32));
+        drawText(metaX, 60.0f, FONT_TITLE_LG, COLOR_TEXT_PRIMARY, fitText(tr.title, FONT_TITLE_LG, 254.0f));
+        drawText(metaX, 88.0f, FONT_ROW_TITLE, COLOR_TEXT_SECOND, fitText(tr.artist, FONT_ROW_TITLE, 254.0f));
+        drawText(metaX, 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED, fitText(tr.album, FONT_CAPTION, 250.0f));
 
         float visX = metaX, visBaseY = 148.0f;
         for (int b = 0; b < AudioPlayer::kVisBands; ++b) {
@@ -996,10 +1049,11 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
     }
 
     if (!state.statusBanner.empty()) {
-        C2D_DrawRectSolid(14.0f, 162.0f, 0.42f, TOP_WIDTH - 28.0f, 20.0f, COLOR_SURFACE_HI);
+        C2D_DrawRectSolid(14.0f, 162.0f, 0.42f, TOP_WIDTH - 28.0f, 20.0f,
+                          state.bannerIsError ? C2D_Color32(0x4A, 0x14, 0x10, 0xFF) : COLOR_SURFACE_HI);
         C2D_DrawRectSolid(14.0f, 162.0f, 0.45f, 3.0f, 20.0f, state.bannerIsError ? COLOR_ERROR : accent);
         drawText(22.0f, 165.0f, FONT_CAPTION, COLOR_TEXT_PRIMARY,
-                 (state.bannerIsError ? "! " : "") + truncate(state.statusBanner, 52));
+                 (state.bannerIsError ? "! " : "") + fitText(state.statusBanner, FONT_CAPTION, 352.0f));
     }
 
     double trackDur = state.currentTrack ? state.currentTrack->durationSec : 0.0;
@@ -1021,12 +1075,12 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
 }
 
 void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
-    static constexpr const char* kTabLabels[6] = {"queue", "home", "library", "sd card", "search", "settings"};
+    static constexpr const char* kTabLabels[6] = {"queue", "home", "library", "sd", "search", "config"};
     int activeIdx = static_cast<int>(state.activeTab);
     for (int slot = 0; slot < 6; ++slot) {
         int idx = ((activeIdx + slot) % 6 + 6) % 6;
         bool isActive = (slot == 0);
-        float scale = isActive ? 0.54f : 0.44f;
+        float scale = isActive ? 0.44f : 0.38f;
         float tx = 8.0f + slot * 52.0f;
         drawText(tx, isActive ? 5.0f : 8.0f, scale,
                  isActive ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECOND, kTabLabels[idx]);
@@ -1065,7 +1119,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             {"Shuffle Queue", state.settings.shuffle ? "ON" : "OFF", state.settings.shuffle},
             {"Repeat Mode", repeatStr, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true},
-            {"Clear Cache (v1.1.0)", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false}
+            {"Clear Cache (v1.1.0)", state.cacheSizeLabel.empty() ? "CLEAR" : fitText(state.cacheSizeLabel, FONT_MICRO, 84.0f), false}
         };
         for (int i = 0; i < VISIBLE_ROWS; ++i) {
             int idx = safeScroll + i;
@@ -1074,10 +1128,10 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             bool sel = (idx == state.selectedIndex);
             drawRowBg(ry, sel, false);
             drawText(14.0f, ry + 10.0f, FONT_SUBTITLE, sel ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECOND, rows[idx].label);
-            float pillX = BOT_WIDTH - 80.0f;
+            float pillX = BOT_WIDTH - 100.0f;
             u32 pillBg = rows[idx].on ? accent : COLOR_TRACK_BG;
-            C2D_DrawRectSolid(pillX, ry + 9.0f, 0.3f, 68.0f, 18.0f, pillBg);
-            drawTextCentered(pillX + 34.0f, ry + 11.0f, FONT_MICRO,
+            C2D_DrawRectSolid(pillX, ry + 9.0f, 0.3f, 88.0f, 18.0f, pillBg);
+            drawTextCentered(pillX + 44.0f, ry + 11.0f, FONT_MICRO,
                              rows[idx].on ? readableTextOn(pillBg) : COLOR_TEXT_PRIMARY, rows[idx].value);
         }
     } else if (state.activeTab == PivotTab::Library && !state.inPlaylistDetail) {
@@ -1086,12 +1140,21 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Wi-Fi Setup Ready");
             drawText(22.0f, bodyY + 30.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "1. Open on phone or PC:");
             C2D_DrawRectSolid(18.0f, bodyY + 48.0f, 0.28f, BOT_WIDTH - 36.0f, 24.0f, COLOR_SURFACE_HI);
-            drawTextCentered(BOT_WIDTH * 0.5f, bodyY + 52.0f, FONT_ROW_TITLE, accent,
-                             fitByWidth(state.loginPortalUrl, FONT_ROW_TITLE, BOT_WIDTH - 48.0f));
+            float urlScale = FONT_ROW_TITLE;
+            std::string fullUrl = fitTextFull(state.loginPortalUrl, FONT_ROW_TITLE, BOT_WIDTH - 48.0f, urlScale);
+            drawTextCentered(BOT_WIDTH * 0.5f, bodyY + 52.0f, urlScale, accent, fullUrl);
             drawTextCentered(BOT_WIDTH * 0.5f, bodyY + 80.0f, FONT_TITLE_LG, COLOR_SUCCESS,
                              "PIN " + state.loginPortalPin);
-            drawText(22.0f, bodyY + 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                     std::string("Press ") + GLYPH_B + " to cancel (3 min)");
+            {
+                std::string cancelText = std::string("Press ") + GLYPH_B + " to cancel";
+                if (state.loginPortalRemainingSec > 0.0) {
+                    int rem = static_cast<int>(state.loginPortalRemainingSec);
+                    char remBuf[24];
+                    snprintf(remBuf, sizeof(remBuf), " (%d:%02d left)", rem / 60, rem % 60);
+                    cancelText += remBuf;
+                }
+                drawText(22.0f, bodyY + 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED, cancelText);
+            }
         } else if (!state.signedIn) {
             C2D_DrawRectSolid(12.0f, bodyY + 6.0f, 0.3f, 3.0f, 128.0f, accent);
             drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Sign In to YouTube Music");
@@ -1115,9 +1178,9 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
                     float ry = bodyY + i * ROW_HEIGHT;
                     bool sel = (idx == state.selectedIndex);
                     drawRowBg(ry, sel, false);
-                    drawText(14.0f, ry + 4.0f, FONT_ROW_TITLE, sel ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECOND, truncate(pl.title, 25));
+                    drawText(14.0f, ry + 4.0f, FONT_ROW_TITLE, sel ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECOND, fitText(pl.title, FONT_ROW_TITLE, 220.0f));
                     drawText(14.0f, ry + 21.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                             truncate(pl.subtitle.empty() ? "Playlist" : pl.subtitle, 28));
+                             fitText(pl.subtitle.empty() ? "Playlist" : pl.subtitle, FONT_CAPTION, 260.0f));
                     drawTextRight(BOT_WIDTH - 12.0f, ry + 13.0f, FONT_CAPTION, COLOR_TEXT_DIM,
                                   std::string(GLYPH_X) + " DL  >");
                 }
@@ -1131,7 +1194,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             C2D_DrawRectSolid(12.0f, bodyY + 29.0f, 0.35f, BOT_WIDTH - 24.0f, 1.5f, accent);
             std::string boxText = state.searchQuery.empty()
                 ? (std::string("Tap here or ") + GLYPH_X + " to search YouTube Music")
-                : ("Search: " + truncate(state.searchQuery, 26));
+                : ("Search: " + fitText(state.searchQuery, FONT_SUBTITLE, 220.0f));
             drawText(18.0f, bodyY + 6.0f, FONT_SUBTITLE,
                      state.searchQuery.empty() ? COLOR_TEXT_MUTED : COLOR_TEXT_PRIMARY, boxText);
             listStartY = bodyY + 30.0f;
@@ -1140,7 +1203,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             C2D_DrawRectSolid(8.0f, bodyY, 0.3f, BOT_WIDTH - 16.0f, 24.0f, COLOR_SURFACE_HI);
             C2D_DrawRectSolid(8.0f, bodyY, 0.35f, 3.0f, 24.0f, accent);
             drawText(16.0f, bodyY + 4.0f, FONT_SUBTITLE, COLOR_TEXT_PRIMARY,
-                     "< " + truncate(state.openPlaylistTitle, 22));
+                      "< " + fitText(state.openPlaylistTitle, FONT_SUBTITLE, 220.0f));
             drawTextRight(BOT_WIDTH - 14.0f, bodyY + 5.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
                           std::string(GLYPH_B) + " back");
             listStartY = bodyY + 28.0f;
@@ -1173,9 +1236,9 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
 
                 drawText(14.0f, ry + 4.0f, FONT_ROW_TITLE,
                          isNow ? accent : (sel ? COLOR_TEXT_PRIMARY : COLOR_TEXT_SECOND),
-                         fitByWidth(item.title, FONT_ROW_TITLE, 240.0f));
+                          fitText(item.title, FONT_ROW_TITLE, 200.0f));
                 drawText(14.0f, ry + 21.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                         fitByWidth(item.artist, FONT_CAPTION, 240.0f));
+                          fitText(item.artist, FONT_CAPTION, 200.0f));
                 std::string rightMeta = std::string(item.cached ? "SD " : "NET ") +
                                         (item.durationSec > 0.0 ? formatTime(item.durationSec) : "");
                 drawTextRight(BOT_WIDTH - 12.0f, ry + 13.0f, FONT_CAPTION, COLOR_TEXT_DIM, rightMeta);
@@ -1208,15 +1271,15 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
     C2D_DrawRectSolid(0.0f, barTop, 0.3f, BOT_WIDTH, 1.0f, COLOR_DIVIDER);
     C2D_DrawRectSolid(0.0f, barTop + 1.0f, 0.25f, BOT_WIDTH, BOT_APPBAR_H - 1.0f, COLOR_BG);
 
-    drawCircleOutline(52.0f, cy, 17.0f, 1.6f, COLOR_TEXT_SECOND, COLOR_BG);
-    drawIconCentered(icons_prev_idx, 52.0f, cy, 20.0f);
-    C2D_DrawCircleSolid(128.0f, cy, 0.4f, 19.0f, accent);
-    drawIconCentered((state.playing && !state.paused) ? icons_pause_idx : icons_play_idx, 128.0f, cy, 22.0f);
-    drawCircleOutline(204.0f, cy, 17.0f, 1.6f, COLOR_TEXT_SECOND, COLOR_BG);
-    drawIconCentered(icons_next_idx, 204.0f, cy, 20.0f);
-    drawCircleOutline(276.0f, cy, 17.0f, 1.6f, COLOR_TEXT_MUTED,
+    drawCircleOutline(52.0f, cy, 19.0f, 1.6f, COLOR_TEXT_SECOND, COLOR_BG);
+    drawIconCentered(icons_prev_idx, 52.0f, cy, 22.0f);
+    C2D_DrawCircleSolid(128.0f, cy, 0.4f, 21.0f, accent);
+    drawIconCentered((state.playing && !state.paused) ? icons_pause_idx : icons_play_idx, 128.0f, cy, 24.0f);
+    drawCircleOutline(204.0f, cy, 19.0f, 1.6f, COLOR_TEXT_SECOND, COLOR_BG);
+    drawIconCentered(icons_next_idx, 204.0f, cy, 22.0f);
+    drawCircleOutline(276.0f, cy, 19.0f, 1.6f, COLOR_TEXT_MUTED,
                       state.sleepTimerActive ? accent : COLOR_SURFACE);
-    drawIconCentered(icons_sleep_idx, 276.0f, cy, 20.0f);
+    drawIconCentered(icons_sleep_idx, 276.0f, cy, 22.0f);
 }
 
 } // namespace ytm

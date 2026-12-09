@@ -46,7 +46,16 @@ void NetWorker::stop() {
     LightLock_Unlock(&m_lock);
     LightEvent_Signal(&m_wakeEvent);
     if (m_thread) {
-        threadJoin(m_thread, U64_MAX);
+        // Cancel was signalled above (HTTP xfer abort + scan checks), so the
+        // worker exits promptly. Join in bounded slices; never free the
+        // handle while the thread may still run.
+        bool joined = false;
+        for (int i = 0; i < 120 && !joined; ++i) {
+            joined = R_SUCCEEDED(threadJoin(m_thread, 250ULL * 1000ULL * 1000ULL));
+        }
+        if (!joined) {
+            threadJoin(m_thread, U64_MAX);
+        }
         threadFree(m_thread);
         m_thread = nullptr;
     }
@@ -56,6 +65,8 @@ void NetWorker::stop() {
     m_progressText.clear();
     m_runningCancel.reset();
     m_runningType = NetJobType::None;
+    m_runningJob = NetJob();
+    m_hasRunningJob = false;
     LightLock_Unlock(&m_lock);
     m_busy.store(false);
 }
@@ -89,6 +100,24 @@ uint32_t NetWorker::enqueue(NetJob job) {
 
     LightLock_Lock(&m_lock);
     job.generation = m_generation;
+    // Coalesce an identical job that is already running (non-stream types):
+    // return its seq so the caller awaits the single in-flight result.
+    if (job.type != NetJobType::StreamTrack && m_hasRunningJob &&
+        sameJobKey(m_runningJob, job)) {
+        uint32_t runningSeq = m_runningJob.seq;
+        LightLock_Unlock(&m_lock);
+        return runningSeq;
+    }
+    // Reject when full BEFORE any side effect (no cancel, no dedup drops)
+    // unless this enqueue would itself dedup a queued job.
+    bool wouldDedup = false;
+    for (const auto& q : m_jobs) {
+        if (sameJobKey(q, job)) { wouldDedup = true; break; }
+    }
+    if (!wouldDedup && m_jobs.size() >= kMaxQueuedJobs) {
+        LightLock_Unlock(&m_lock);
+        return 0;
+    }
     // Rapid skipping: a new StreamTrack cancels the running StreamTrack now.
     if (job.type == NetJobType::StreamTrack &&
         m_runningType == NetJobType::StreamTrack && m_runningCancel) {
@@ -113,11 +142,12 @@ uint32_t NetWorker::enqueue(NetJob job) {
             ++it;
         }
     }
-    if (m_jobs.size() >= kMaxQueuedJobs) {
-        LightLock_Unlock(&m_lock);
-        return 0;
+    if (job.type == NetJobType::StreamTrack) {
+        // Priority lane: buffering jumps ahead of queued scans/cache work.
+        m_jobs.push_front(std::move(job));
+    } else {
+        m_jobs.push_back(std::move(job));
     }
-    m_jobs.push_back(std::move(job));
     LightLock_Unlock(&m_lock);
 
     LightEvent_Signal(&m_wakeEvent);
@@ -188,6 +218,8 @@ void NetWorker::workerLoop() {
             if (!job.cancelFlag) job.cancelFlag = std::make_shared<std::atomic<bool>>(false);
             m_runningCancel = job.cancelFlag;
             m_runningType = job.type;
+            m_runningJob = job;
+            m_hasRunningJob = true;
         }
         LightLock_Unlock(&m_lock);
 
@@ -203,6 +235,8 @@ void NetWorker::workerLoop() {
         LightLock_Lock(&m_lock);
         m_runningCancel.reset();
         m_runningType = NetJobType::None;
+        m_runningJob = NetJob();
+        m_hasRunningJob = false;
         LightLock_Unlock(&m_lock);
     }
     m_busy.store(false);
@@ -313,13 +347,18 @@ void NetWorker::executeJob(const NetJob& job) {
             break;
         }
         case NetJobType::ScanSdLibrary: {
-            res.tracks = SdLibrary::scanLocalTracks();
-            res.cacheBytes = SdLibrary::getCacheSizeBytes();
+            res.tracks = SdLibrary::scanLocalTracks(cancelPtr);
+            res.cacheBytes = SdLibrary::getCacheSizeBytes(cancelPtr);
             res.ok = true;
             break;
         }
         case NetJobType::FetchCacheSize: {
-            res.cacheBytes = SdLibrary::getCacheSizeBytes();
+            res.cacheBytes = SdLibrary::getCacheSizeBytes(cancelPtr);
+            res.ok = true;
+            break;
+        }
+        case NetJobType::ClearCache: {
+            res.savedCount = SdLibrary::clearCache();
             res.ok = true;
             break;
         }
@@ -327,8 +366,15 @@ void NetWorker::executeJob(const NetJob& job) {
             break;
     }
 
+    if (cancelPtr && cancelPtr->load()) res.cancelled = true;
+
     LightLock_Lock(&m_lock);
-    m_results.push_back(std::move(res));
+    // Stale-generation results (cancelled while running) are dropped for
+    // non-stream types so late completions cannot overwrite newer lists.
+    // StreamTrack always reports so the UI clears its buffering state.
+    if (job.generation == m_generation || job.type == NetJobType::StreamTrack) {
+        m_results.push_back(std::move(res));
+    }
     LightLock_Unlock(&m_lock);
 }
 

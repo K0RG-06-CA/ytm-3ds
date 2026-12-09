@@ -229,7 +229,16 @@ bool AudioPlayer::init() {
 
 void AudioPlayer::shutdown() {
     LightLock_Lock(&m_apiLock);
-    stopLocked();
+    requestStopLocked();
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        threadJoin(oldThread, U64_MAX);
+        threadFree(oldThread);
+    }
+    LightLock_Lock(&m_apiLock);
+    finishStopLocked();
     for (int i = 0; i < kNumBuffers; ++i) {
         if (m_pcmBuf[i]) {
             linearFree(m_pcmBuf[i]);
@@ -322,11 +331,20 @@ bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
 
 void AudioPlayer::stop() {
     LightLock_Lock(&m_apiLock);
-    stopLocked();
+    requestStopLocked();
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        threadJoin(oldThread, U64_MAX);
+        threadFree(oldThread);
+    }
+    LightLock_Lock(&m_apiLock);
+    finishStopLocked();
     LightLock_Unlock(&m_apiLock);
 }
 
-void AudioPlayer::stopLocked() {
+void AudioPlayer::requestStopLocked() {
     m_stopRequested.store(true);
     m_paused.store(false);
     if (m_ndspReady) {
@@ -334,11 +352,9 @@ void AudioPlayer::stopLocked() {
         ndspChnSetPaused(0, false);
         LightLock_Unlock(&m_ndspLock);
     }
-    if (m_thread) {
-        threadJoin(m_thread, U64_MAX);
-        threadFree(m_thread);
-        m_thread = nullptr;
-    }
+}
+
+void AudioPlayer::finishStopLocked() {
     if (m_ndspReady) {
         LightLock_Lock(&m_ndspLock);
         ndspChnWaveBufClear(0);

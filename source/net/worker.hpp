@@ -23,7 +23,8 @@ enum class NetJobType {
     FetchCover,        // Background thumbnail download
     FetchLyrics,       // Background LRCLib synced lyrics fetch
     ScanSdLibrary,     // SD music scan + cache size (off main thread)
-    FetchCacheSize     // Cache directory size only (off main thread)
+    FetchCacheSize,    // Cache directory size only (off main thread)
+    ClearCache         // Delete cache files (off main thread)
 };
 
 struct NetJob {
@@ -92,6 +93,8 @@ private:
     uint32_t m_generation = 0; // guarded by m_lock
     std::shared_ptr<std::atomic<bool>> m_runningCancel; // guarded by m_lock
     NetJobType m_runningType = NetJobType::None;        // guarded by m_lock
+    NetJob m_runningJob;                                 // guarded by m_lock
+    bool m_hasRunningJob = false;                        // guarded by m_lock
 
     std::deque<NetJob> m_jobs;
     std::vector<NetResult> m_results;

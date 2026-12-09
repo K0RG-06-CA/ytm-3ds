@@ -165,12 +165,14 @@ void probeWavMetadata(const std::string& path, Track& track) {
     fclose(fp);
 }
 
-void scanDirectory(const std::string& dirPath, std::vector<Track>& out) {
+void scanDirectory(const std::string& dirPath, std::vector<Track>& out,
+                   std::atomic<bool>* cancelFlag) {
     DIR* dir = opendir(dirPath.c_str());
     if (!dir) return;
 
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
+        if (cancelFlag && cancelFlag->load()) break;
         if (ent->d_name[0] == '.') continue;
         std::string name = ent->d_name;
         AudioFormat fmt = SdLibrary::detectFormat(name);
@@ -247,11 +249,13 @@ std::string SdLibrary::sanitizeFilename(const std::string& name) {
     return out;
 }
 
-std::vector<Track> SdLibrary::scanLocalTracks() {
+std::vector<Track> SdLibrary::scanLocalTracks(std::atomic<bool>* cancelFlag) {
     ensureDirectories();
     std::vector<Track> tracks;
-    scanDirectory(kMusicDir, tracks);
-    scanDirectory(kAltMusicDir, tracks);
+    scanDirectory(kMusicDir, tracks, cancelFlag);
+    if (!cancelFlag || !cancelFlag->load()) {
+        scanDirectory(kAltMusicDir, tracks, cancelFlag);
+    }
 
     std::sort(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) {
         return toLower(a.title) < toLower(b.title);
@@ -443,12 +447,13 @@ void SdLibrary::saveSettings(const AppSettings& settings) {
     json_decref(root);
 }
 
-uint64_t SdLibrary::getCacheSizeBytes() {
+uint64_t SdLibrary::getCacheSizeBytes(std::atomic<bool>* cancelFlag) {
     uint64_t total = 0;
     DIR* dir = opendir(kCacheDir);
     if (!dir) return 0;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
+        if (cancelFlag && cancelFlag->load()) break;
         if (ent->d_name[0] == '.') continue;
         std::string full = std::string(kCacheDir) + "/" + ent->d_name;
         struct stat st {};

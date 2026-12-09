@@ -45,6 +45,7 @@ struct RenderState {
     bool loginPortalActive = false;
     std::string loginPortalUrl;
     std::string loginPortalPin;
+    double loginPortalRemainingSec = 0.0;
     bool wifiConnected = false;
     int batteryPercent = 100;
     bool charging = false;
@@ -90,17 +91,22 @@ private:
     void drawAeroSpriteClippedLeft(size_t idx, float x, float y, float z, float w, float h, float ratio);
     void drawAeroSpriteClippedBottom(size_t idx, float x, float y, float z, float w, float h, float ratio);
 
-    static std::string truncate(const std::string& s, size_t maxChars);
+    float measureTextWidth(const std::string& s, float scale);
+    std::string fitText(const std::string& text, float scale, float maxW);
+    std::string fitTextFull(const std::string& text, float scale, float maxW, float& outScale);
     static std::string formatTime(double sec);
 
     C3D_RenderTarget* m_topTarget = nullptr;
     C3D_RenderTarget* m_botTarget = nullptr;
     C2D_Font m_systemFont = nullptr;
     C2D_TextBuf m_textBuf = nullptr;
+    C2D_TextBuf m_measureBuf = nullptr;
     C2D_SpriteSheet m_iconSheet = nullptr;
     C2D_SpriteSheet m_aeroSheet = nullptr;
     C2D_SpriteSheet m_aeroBgSheet = nullptr;
     int m_loadedWallpaper = -1;
+    int m_attemptedWallpaper = -1;
+    int m_textDrops = 0;
     std::array<float, AudioPlayer::kVisBands> m_eqPeaks{};
     long m_lastClockMinute = -1;
     char m_cachedClock[8] = "00:00";
