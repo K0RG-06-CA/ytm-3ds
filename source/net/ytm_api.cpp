@@ -20,7 +20,7 @@ constexpr const char* kBrowseUrl = "https://music.youtube.com/youtubei/v1/browse
 constexpr const char* kPlayerUrl = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 
 constexpr int    kMaxJsonDepth    = 32;
-constexpr size_t kMaxJsonNodes    = 25000;
+constexpr size_t kMaxJsonNodes    = 80000;
 constexpr size_t kMaxLyricsBytes  = 64 * 1024;
 
 bool isValidVideoId(const std::string& id) {
@@ -84,15 +84,15 @@ std::string buildWebRemixContext() {
 }
 
 std::string buildVisionOsContext() {
-    return R"("context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.5.23O471","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","userAgent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15","osName":"visionOS","osVersion":"26.5.23O471","hl":"en","gl":"US"}})";
 }
 
 std::string buildAndroidVrContext() {
-    return R"("context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"userAgent":"com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip","osName":"Android","osVersion":"12L","hl":"en","gl":"US"}})";
 }
 
 std::string buildIosContext() {
-    return R"("context":{"client":{"clientName":"IOS","clientVersion":"21.26.4","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"IOS","clientVersion":"21.26.4","deviceMake":"Apple","deviceModel":"iPhone16,2","userAgent":"com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US"}})";
 }
 
 std::string escapeJsonString(const std::string& input) {
@@ -270,6 +270,16 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
     }
 }
 
+void appendPlaylistUnique(std::vector<Playlist>& out, Playlist&& pl) {
+    if (pl.browseId.empty() || pl.browseId.size() > 128 || pl.browseId == "VLLM" || pl.title.empty()) {
+        return;
+    }
+    for (const auto& existing : out) {
+        if (existing.browseId == pl.browseId) return;
+    }
+    out.push_back(std::move(pl));
+}
+
 void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
                       int depth, size_t& visited) {
     if (!node || out.size() >= maxItems || depth > kMaxJsonDepth || visited >= kMaxJsonNodes) {
@@ -284,15 +294,39 @@ void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
             json_t* be = nav ? json_object_get(nav, "browseEndpoint") : nullptr;
             json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
             if (json_is_string(bid)) {
+                Playlist pl;
+                pl.browseId = json_string_value(bid);
+                pl.title = extractRunsText(json_object_get(card, "title"));
+                pl.subtitle = extractRunsText(json_object_get(card, "subtitle"));
+                appendPlaylistUnique(out, std::move(pl));
+            }
+            return;
+        }
+
+        json_t* row = json_object_get(node, "musicResponsiveListItemRenderer");
+        if (json_is_object(row)) {
+            json_t* nav = json_object_get(row, "navigationEndpoint");
+            json_t* be = nav ? json_object_get(nav, "browseEndpoint") : nullptr;
+            json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
+            if (json_is_string(bid)) {
                 std::string browseId = json_string_value(bid);
-                if (!browseId.empty() && browseId.size() <= 128 && browseId != "VLLM") {
+                if (browseId.rfind("VL", 0) == 0 || browseId.rfind("PL", 0) == 0 ||
+                    browseId.rfind("MPREb_", 0) == 0) {
                     Playlist pl;
-                    pl.browseId = browseId;
-                    pl.title = extractRunsText(json_object_get(card, "title"));
-                    pl.subtitle = extractRunsText(json_object_get(card, "subtitle"));
-                    if (!pl.title.empty()) {
-                        out.push_back(std::move(pl));
+                    pl.browseId = std::move(browseId);
+                    json_t* cols = json_object_get(row, "flexColumns");
+                    if (json_is_array(cols)) {
+                        size_t n = json_array_size(cols);
+                        if (n > 0) {
+                            json_t* c0 = json_object_get(json_array_get(cols, 0), "musicResponsiveListItemFlexColumnRenderer");
+                            if (c0) pl.title = extractRunsText(json_object_get(c0, "text"));
+                        }
+                        if (n > 1) {
+                            json_t* c1 = json_object_get(json_array_get(cols, 1), "musicResponsiveListItemFlexColumnRenderer");
+                            if (c1) pl.subtitle = extractRunsText(json_object_get(c1, "text"));
+                        }
                     }
+                    appendPlaylistUnique(out, std::move(pl));
                 }
             }
             return;
@@ -376,23 +410,37 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
 
     results.push_back({"VLLM", "Liked Songs", "Your liked YouTube Music tracks"});
 
-    std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":\"FEmusic_liked_playlists\"}";
-    HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15);
-    if (!resp.ok()) {
-        if (outError) *outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
-        return results;
+    static constexpr const char* kBrowseIds[2] = {
+        "FEmusic_liked_playlists",
+        "FEmusic_library_landing"
+    };
+    std::string lastErr;
+    for (const char* bid : kBrowseIds) {
+        std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":\"" + bid + "\"}";
+        HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15);
+        if (!resp.ok()) {
+            lastErr = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
+            continue;
+        }
+
+        json_error_t jerr {};
+        json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
+        if (!root) {
+            lastErr = "Library JSON parse error";
+            continue;
+        }
+
+        size_t visited = 0;
+        collectPlaylists(root, results, 40, 0, visited);
+        json_decref(root);
+        if (results.size() > 1) {
+            return results;
+        }
     }
 
-    json_error_t jerr {};
-    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
-    if (!root) {
-        if (outError) *outError = "Library JSON parse error";
-        return results;
+    if (results.size() <= 1 && !lastErr.empty() && outError) {
+        *outError = lastErr;
     }
-
-    size_t visited = 0;
-    collectPlaylists(root, results, 40, 0, visited);
-    json_decref(root);
     return results;
 }
 
@@ -428,6 +476,7 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
 namespace {
 
 struct PlayerClientProfile {
+    const char* tag;
     std::string context;
     const char* userAgent;
     std::vector<std::string> headers;
@@ -435,16 +484,17 @@ struct PlayerClientProfile {
 
 std::vector<PlayerClientProfile> buildPlayerProfiles() {
     // VISIONOS does not require a GVS PO Token or JS deciphering, and returns direct WebM/Opus URLs.
-    // ANDROID_VR and IOS serve as fallbacks. Never attach web browser cookies/SAPISIDHASH here.
+    // ANDROID_VR (1.60.19) and IOS serve as fallbacks. Never attach web cookies/SAPISIDHASH here.
     static constexpr const char* kVisionOsUa =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
     static constexpr const char* kAndroidVrUa =
-        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
     static constexpr const char* kIosUa =
         "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
     return {
         {
+            "V",
             buildVisionOsContext(),
             kVisionOsUa,
             {
@@ -454,15 +504,17 @@ std::vector<PlayerClientProfile> buildPlayerProfiles() {
             }
         },
         {
+            "VR",
             buildAndroidVrContext(),
             kAndroidVrUa,
             {
                 "X-YouTube-Client-Name: 28",
-                "X-YouTube-Client-Version: 1.65.10",
+                "X-YouTube-Client-Version: 1.60.19",
                 std::string("User-Agent: ") + kAndroidVrUa
             }
         },
         {
+            "iOS",
             buildIosContext(),
             kIosUa,
             {
@@ -493,7 +545,7 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
-        outError = "Player JSON parse error";
+        outError = "JSON err";
         return false;
     }
 
@@ -512,8 +564,8 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
     json_t* formats = sd ? json_object_get(sd, "adaptiveFormats") : nullptr;
     if (!json_is_array(formats)) {
         json_t* ps = json_object_get(root, "playabilityStatus");
-        json_t* reason = ps ? json_object_get(ps, "reason") : nullptr;
-        outError = json_is_string(reason) ? json_string_value(reason) : "No adaptiveFormats returned";
+        json_t* st = ps ? json_object_get(ps, "status") : nullptr;
+        outError = json_is_string(st) ? json_string_value(st) : "no fmts";
         json_decref(root);
         return false;
     }
@@ -560,7 +612,7 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
 
     json_decref(root);
     if (bestUrl.empty()) {
-        outError = "No verified audio stream found";
+        outError = "no url";
         return false;
     }
 
@@ -581,14 +633,17 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
         return false;
     }
 
-    std::string lastError = "No verified audio stream found";
+    std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
-        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, lastError)) {
+        std::string err;
+        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err)) {
             return true;
         }
+        if (!summary.empty()) summary += "/";
+        summary += std::string(profile.tag) + ":" + err;
     }
 
-    if (outError) *outError = lastError;
+    if (outError) *outError = summary.empty() ? "No verified audio stream found" : summary;
     return false;
 }
 
@@ -604,7 +659,7 @@ bool YtmApi::downloadTrack(Track& track,
         return false;
     }
 
-    std::string lastError = "Stream download failed";
+    std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
         if (cancelFlag && cancelFlag->load()) {
             if (outError) *outError = "Cancelled";
@@ -614,7 +669,10 @@ bool YtmApi::downloadTrack(Track& track,
         std::string url;
         AudioFormat fmt = track.format;
         double dur = track.durationSec;
-        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, lastError)) {
+        std::string resErr;
+        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, resErr)) {
+            if (!summary.empty()) summary += "/";
+            summary += std::string(profile.tag) + ":" + resErr;
             continue;
         }
 
@@ -641,11 +699,12 @@ bool YtmApi::downloadTrack(Track& track,
             track.cached = true;
             return true;
         }
-        lastError = dlErr.empty() ? "Download failed" : dlErr;
+        if (!summary.empty()) summary += "/";
+        summary += std::string(profile.tag) + ":" + (dlErr.empty() ? "DL err" : dlErr);
         if (cancelFlag && cancelFlag->load()) break;
     }
 
-    if (outError) *outError = lastError;
+    if (outError) *outError = summary.empty() ? "Stream download failed" : summary;
     return false;
 }
 
