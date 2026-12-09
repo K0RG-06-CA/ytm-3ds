@@ -506,13 +506,11 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         C2D_DrawRectSolid(0.0f, 0.0f, 0.11f, TOP_WIDTH, TOP_HEIGHT, C2D_Color32(0xB9, 0xD4, 0xE8, 0xFF));
     }
 
-    // 1. Aero Glass Top Status Bar (400x24) over a uniform solid backing so
-    // dark glyphs keep contrast across the sprite's light-to-dark seam.
+    // 1. Glossy Aero Glass Top Status Bar (400x24) with crisp DWM white-with-shadow glass text
     drawAeroSprite(aero_top_status_bar_idx, 0.0f, 0.0f, 0.20f, TOP_WIDTH, 24.0f);
-    C2D_DrawRectSolid(0.0f, 0.0f, 0.21f, TOP_WIDTH, 24.0f, AERO_FROST_BACKING);
     drawAeroSprite(aero_ico_note_idx, 8.0f, 5.5f, 0.30f, 13.0f, 13.0f);
     std::string modeLabel = state.showLyrics ? "YTM-3DS  •  Lyrics" : "YTM-3DS  •  Now Playing";
-    drawText(25.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, modeLabel);
+    drawTextGlass(25.0f, 5.0f, FONT_CAPTION, modeLabel);
 
     time_t now = time(nullptr);
     long curMin = static_cast<long>(now / 60);
@@ -528,20 +526,19 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
     snprintf(batBuf, sizeof(batBuf), "%d%%%s", batPct, state.charging ? "+" : "");
 
     if (state.wifiConnected && !state.settings.offlineOnly) {
-        C2D_DrawCircleSolid(281.0f, 12.0f, 0.29f, 11.0f, C2D_Color32(0x08, 0x18, 0x28, 0xB0));
         drawAeroSprite(aero_ico_wifi_idx, 274.0f, 5.0f, 0.30f, 14.0f, 14.0f);
         if (!state.settings.proxyUrl.empty()) {
-            drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "PROXY");
+            drawTextGlass(224.0f, 6.0f, FONT_MICRO, "PROXY");
         }
     } else if (state.settings.offlineOnly) {
-        drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "SD-ONLY");
+        drawTextGlass(224.0f, 6.0f, FONT_MICRO, "SD-ONLY");
     } else {
-        drawText(224.0f, 6.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "NO NET");
+        drawTextGlass(224.0f, 6.0f, FONT_MICRO, "NO NET");
     }
-    drawTextRight(334.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, m_cachedClock);
+    drawTextGlassRight(334.0f, 5.0f, FONT_CAPTION, m_cachedClock);
     drawAeroSpriteClippedLeft(aero_ico_battery_idx, 339.0f, 5.5f, 0.30f, 20.0f, 13.0f,
                               static_cast<float>(batPct) / 100.0f);
-    drawTextRight(395.0f, 5.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, batBuf);
+    drawTextGlassRight(395.0f, 5.0f, FONT_CAPTION, batBuf);
 
     // 2. Translucent Aero Glass Main Stage Card (384x180 + drop shadow + high-readability frost backing)
     drawAeroSprite(aero_top_glass_card_shadow_idx, 6.0f, 27.0f, 0.22f, 392.0f, 186.0f);
@@ -581,7 +578,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         drawText(46.0f, 38.0f, FONT_SUBTITLE, AERO_TEXT_PRIMARY,
                  fitText(tr.title + " - " + tr.artist, FONT_SUBTITLE, 260.0f));
         drawAeroSprite(aero_pill_badge_green_idx, 314.0f, 37.0f, 0.35f, 66.0f, 16.0f);
-        drawTextCentered(347.0f, 39.0f, FONT_MICRO, AERO_TEXT_PRIMARY, "LRC SYNC");
+        drawTextGlassCentered(347.0f, 39.0f, FONT_MICRO, "LRC SYNC");
         C2D_DrawRectSolid(20.0f, 59.0f, 0.32f, 360.0f, 1.0f, AERO_ROW_DIVIDER);
 
         if (!state.currentLyrics || state.currentLyrics->empty()) {
@@ -652,10 +649,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
         bool isSd = (tr.source == TrackSource::LocalSD);
         drawAeroSprite(isSd ? aero_pill_badge_green_idx : aero_pill_badge_blue_idx,
                        metaX, 92.0f, 0.35f, 82.0f, 17.0f);
-        C2D_DrawRectSolid(metaX, 92.0f, 0.36f, 82.0f, 17.0f,
-                          isSd ? C2D_Color32(0xBF, 0xE8, 0xC8, 0xFF)
-                               : C2D_Color32(0xBF, 0xE3, 0xF7, 0xFF));
-        drawTextCentered(metaX + 41.0f, 94.0f, FONT_MICRO, AERO_TEXT_PRIMARY, formatBadge(tr));
+        drawTextGlassCentered(metaX + 41.0f, 94.0f, FONT_MICRO, formatBadge(tr));
 
         std::string extraMeta;
         if (state.queueIndex >= 0 && state.queueCount > 0) {
@@ -726,12 +720,11 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
 
     // 5. Compact Aero Glass Hardware Hint Footer (400x24) with authentic 3DS Rodin button glyphs
     drawAeroSprite(aero_top_footer_bar_idx, 0.0f, 216.0f, 0.20f, TOP_WIDTH, 24.0f);
-    C2D_DrawRectSolid(0.0f, 216.0f, 0.21f, TOP_WIDTH, 24.0f, AERO_FROST_BACKING);
     std::string hint = std::string(GLYPH_Y) + (state.showLyrics ? " Now Playing  " : " Lyrics  ") +
                        GLYPH_A + " Play  " +
                        GLYPH_L + "/" + GLYPH_R + " Skip  " +
                        "SEL Pocket";
-    drawTextCentered(TOP_WIDTH * 0.5f, 221.0f, FONT_CAPTION, AERO_TEXT_PRIMARY, hint);
+    drawTextGlassCentered(TOP_WIDTH * 0.5f, 221.0f, FONT_CAPTION, hint);
 }
 
 void Renderer::renderBottomScreenAero(const RenderState& state) {
@@ -751,15 +744,10 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         float tx = 2.0f + i * 53.0f;
         drawAeroSprite(active ? aero_tab_active_idx : aero_tab_inactive_idx,
                        tx, 1.0f, 0.26f, 51.0f, 28.0f);
-        // Solid backing ABOVE the (opaque, seam-gradient) sprite so glyph
-        // contrast is uniform across the whole label band.
-        C2D_DrawRectSolid(tx, 1.0f, 0.27f, 51.0f, 28.0f,
-                          active ? C2D_Color32(0xBF, 0xE3, 0xF7, 0xFF)
-                                 : C2D_Color32(0xE8, 0xF1, 0xF8, 0xFF));
         if (active) {
-            drawTextCentered(tx + 25.5f, 8.5f, FONT_MICRO, AERO_TEXT_PRIMARY, kAeroTabs[i]);
+            drawTextGlassCentered(tx + 25.5f, 8.5f, FONT_MICRO, kAeroTabs[i]);
         } else {
-            drawTextCentered(tx + 25.5f, 8.5f, FONT_MICRO, AERO_TEXT_SECOND, kAeroTabs[i]);
+            drawTextCentered(tx + 25.5f, 8.5f, FONT_MICRO, AERO_TEXT_PRIMARY, kAeroTabs[i]);
         }
     }
 
@@ -968,7 +956,6 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         int maxOff = std::max(1, totalItems - visRows);
         float travel = std::max(0.0f, (scrollTrackH - 4.0f) - thumbH);
         float thumbY = scrollTrackY + 2.0f + (static_cast<float>(std::min(safeScroll, maxOff)) / static_cast<float>(maxOff)) * travel;
-        C2D_DrawRectSolid(294.0f, thumbY, 0.33f, 16.0f, thumbH, C2D_Color32(0x10, 0x32, 0x52, 0xFF));
         drawAeroSprite(aero_aero_scrollbar_thumb_idx, 296.0f, thumbY, 0.34f, 12.0f, thumbH);
     }
 
@@ -984,34 +971,6 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
     drawAeroSpriteCentered(aero_btn_next_idx, 204.0f, cy, 0.55f, 38.0f);
     drawAeroSpriteCentered(state.sleepTimerActive ? aero_btn_sleep_on_idx : aero_btn_sleep_idx,
                            274.0f, cy, 0.55f, 38.0f);
-
-    // Dark glyph overlays: the orb pictograms are pale on pale (low
-    // luminance contrast), so redraw transport glyphs in deep navy.
-    {
-        const u32 glyphDark = C2D_Color32(0x08, 0x18, 0x28, 0xFF);
-        // Previous: two left-pointing triangles
-        C2D_DrawTriangle(58.0f, cy - 8.0f, glyphDark, 58.0f, cy + 8.0f, glyphDark, 46.0f, cy, glyphDark, 0.62f);
-        C2D_DrawTriangle(48.0f, cy - 8.0f, glyphDark, 48.0f, cy + 8.0f, glyphDark, 36.0f, cy, glyphDark, 0.62f);
-        // Next: two right-pointing triangles
-        C2D_DrawTriangle(194.0f, cy - 8.0f, glyphDark, 194.0f, cy + 8.0f, glyphDark, 206.0f, cy, glyphDark, 0.62f);
-        C2D_DrawTriangle(204.0f, cy - 8.0f, glyphDark, 204.0f, cy + 8.0f, glyphDark, 216.0f, cy, glyphDark, 0.62f);
-        // Play / Pause orb (center y is cy-2, matching the sprite)
-        if (state.playing && !state.paused) {
-            C2D_DrawRectSolid(122.0f, cy - 11.0f, 0.62f, 5.0f, 18.0f, glyphDark);
-            C2D_DrawRectSolid(130.0f, cy - 11.0f, 0.62f, 5.0f, 18.0f, glyphDark);
-        } else {
-            C2D_DrawTriangle(121.0f, cy - 11.0f, glyphDark, 121.0f, cy + 7.0f, glyphDark, 137.0f, cy - 2.0f, glyphDark, 0.62f);
-        }
-        // Sleep: dark disc with Z (white when timer active, steel when not)
-        C2D_DrawCircleSolid(274.0f, cy, 0.62f, 11.0f, glyphDark);
-        if (state.sleepTimerActive) {
-            drawCircleOutline(274.0f, cy, 13.5f, 2.0f, AERO_ACCENT_GREEN, glyphDark);
-        }
-        drawTextCentered(274.0f, cy - 7.0f, FONT_SUBTITLE,
-                         state.sleepTimerActive ? C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF)
-                                                : C2D_Color32(0x9F, 0xB6, 0xC9, 0xFF),
-                         "Z");
-    }
 }
 
 // ============================================================================
