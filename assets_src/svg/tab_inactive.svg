@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="52" height="24" viewBox="0 0 52 24">
+  <defs>
+    <linearGradient id="iTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#c2e8fc" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="iBot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#124775" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#22689c" stop-opacity="0.28"/>
+    </linearGradient>
+    <clipPath id="ic"><rect x="1.5" y="1.5" width="49" height="21" rx="3.5"/></clipPath>
+  </defs>
+  <g clip-path="url(#ic)">
+    <rect x="1" y="1" width="50" height="11" fill="url(#iTop)"/>
+    <rect x="1" y="12" width="50" height="11" fill="url(#iBot)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="51" height="23" rx="4" fill="none" stroke="#0d385e" stroke-opacity="0.62" stroke-width="1"/>
+  <rect x="1.5" y="1.5" width="49" height="21" rx="3" fill="none" stroke="#ffffff" stroke-opacity="0.52" stroke-width="1"/>
+</svg>

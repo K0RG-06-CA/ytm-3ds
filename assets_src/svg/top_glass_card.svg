@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="180" viewBox="0 0 384 180">
+  <defs>
+    <linearGradient id="glassBody" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f2fbff" stop-opacity="0.82"/>
+      <stop offset="48%" stop-color="#dff4ff" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#c8e9fa" stop-opacity="0.70"/>
+      <stop offset="100%" stop-color="#e2f6ff" stop-opacity="0.82"/>
+    </linearGradient>
+    <linearGradient id="splitShine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.68"/>
+      <stop offset="85%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="diagGleam" x1="0" y1="0" x2="1" y2="0.45">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.0"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.0"/>
+      <stop offset="78%" stop-color="#b8f4ff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+    <clipPath id="cardClip">
+      <rect x="2" y="2" width="380" height="176" rx="6" ry="6"/>
+    </clipPath>
+  </defs>
+  <!-- Base translucent Aero frosted glass -->
+  <rect x="1.5" y="1.5" width="381" height="177" rx="7" ry="7" fill="url(#glassBody)"/>
+  <!-- 50% horizontal split-gloss reflection -->
+  <g clip-path="url(#cardClip)">
+    <rect x="2" y="2" width="380" height="86" fill="url(#splitShine)"/>
+    <rect x="2" y="2" width="380" height="176" fill="url(#diagGleam)"/>
+    <line x1="2" y1="88.5" x2="382" y2="88.5" stroke="#ffffff" stroke-opacity="0.32" stroke-width="1"/>
+  </g>
+  <!-- 1px dark outer border -->
+  <rect x="0.5" y="0.5" width="383" height="179" rx="7.5" ry="7.5" fill="none" stroke="#0d3458" stroke-opacity="0.82" stroke-width="1"/>
+  <!-- 1px inner white specular rim -->
+  <rect x="1.5" y="1.5" width="381" height="177" rx="6.5" ry="6.5" fill="none" stroke="#ffffff" stroke-opacity="0.86" stroke-width="1"/>
+</svg>

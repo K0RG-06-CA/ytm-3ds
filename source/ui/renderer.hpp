@@ -31,6 +31,8 @@ struct RenderState {
     const std::vector<Playlist>* visiblePlaylists = nullptr;
     bool inPlaylistDetail = false;
     std::string openPlaylistTitle;
+    int queueIndex = -1;
+    int queueCount = 0;
 
     std::string searchQuery;
     std::string statusBanner;
@@ -59,21 +61,28 @@ public:
 
     static u32 accentColorForIndex(int idx);
     static const char* accentNameForIndex(int idx);
+    static const char* wallpaperNameFor(AeroWallpaper wp);
 
 private:
     void renderTopScreen(const RenderState& state, u32 accent);
     void renderBottomScreen(const RenderState& state, u32 accent);
+    void renderTopScreenAero(const RenderState& state);
+    void renderBottomScreenAero(const RenderState& state);
 
     void drawText(float x, float y, float scale, u32 color, const std::string& text);
     void drawTextRight(float rightX, float y, float scale, u32 color, const std::string& text);
     void drawTextCentered(float centerX, float y, float scale, u32 color, const std::string& text);
+    void drawTextGlass(float x, float y, float scale, const std::string& text);
+    void drawTextGlassRight(float rightX, float y, float scale, const std::string& text);
+    void drawTextGlassCentered(float centerX, float y, float scale, const std::string& text);
+
     void drawCircleOutline(float cx, float cy, float r, float thickness, u32 color, u32 fillColor);
     void drawIconCentered(size_t iconIdx, float cx, float cy, float size);
     void drawAeroSprite(size_t idx, float x, float y, float z, float w, float h);
     void drawAeroSpriteCentered(size_t idx, float cx, float cy, float z, float size);
-    void drawAeroGlassPanel(float x, float y, float z, float w, float h);
-    void drawAeroPane(float x, float y, float z, float w, float h);
-    void drawAeroRowSelected(float x, float y, float z, float w, float h);
+    void drawAeroBgSprite(size_t idx, float x, float y, float z, float w, float h);
+    void drawAeroSpriteClippedLeft(size_t idx, float x, float y, float z, float w, float h, float ratio);
+    void drawAeroSpriteClippedBottom(size_t idx, float x, float y, float z, float w, float h, float ratio);
 
     static std::string truncate(const std::string& s, size_t maxChars);
     static std::string formatTime(double sec);
@@ -84,6 +93,8 @@ private:
     C2D_TextBuf m_textBuf = nullptr;
     C2D_SpriteSheet m_iconSheet = nullptr;
     C2D_SpriteSheet m_aeroSheet = nullptr;
+    C2D_SpriteSheet m_aeroBgSheet = nullptr;
+    std::array<float, AudioPlayer::kVisBands> m_eqPeaks{};
     bool m_initialized = false;
 };
 

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="296" height="31" viewBox="0 0 296 31">
+  <defs>
+    <linearGradient id="selGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f2f9ff"/>
+      <stop offset="48%" stop-color="#dceeff"/>
+      <stop offset="50%" stop-color="#cde6ff"/>
+      <stop offset="100%" stop-color="#b9dcff"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="294" height="29" rx="3" fill="url(#selGrad)"/>
+  <rect x="0.5" y="0.5" width="295" height="30" rx="3.5" fill="none" stroke="#7da2ce" stroke-width="1"/>
+  <rect x="1.5" y="1.5" width="293" height="28" rx="2.5" fill="none" stroke="#ffffff" stroke-opacity="0.88" stroke-width="1"/>
+</svg>

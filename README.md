@@ -1,6 +1,6 @@
 # YTM-3DS
 
-Fast, native **YouTube Music & Pocket MP3 Player** for the **Nintendo New 2DS XL / New 3DS**, designed after the **Windows Phone 7 / Metro (2010)** style guide using the authentic **Nintendo 3DS System Font (Rodin)** and native Nintendo button glyphs.
+Fast, native **YouTube Music & Pocket MP3 Player** for the **Nintendo New 2DS XL / New 3DS**, featuring a **Frutiger Aero (Windows 7 / Vista 2010 + Windows Mobile 6 QVGA 2007)** UI rendered with authentic **POV-Ray 3.7**, **Inkscape**, and **ImageMagick** assets alongside the native **Nintendo 3DS System Font (Rodin)** and hardware button glyphs (with an optional Windows Phone 7 / Metro theme toggle in Settings).
 
 ## Highlights
 
@@ -9,9 +9,10 @@ Fast, native **YouTube Music & Pocket MP3 Player** for the **Nintendo New 2DS XL
   - Disables hardware sleep while playing (`aptSetSleepAllowed(false)`).
   - Detects lid close/open via `PTMU_GetShellState` and powers off both LCD backlights via `GSPLCD_PowerOffBacklight`, pausing GPU rendering for battery savings.
   - Locks face buttons and touchscreen in your pocket while keeping `L`/`R` track skip, `START` play/pause, and the physical volume slider active.
-- **Dual-Screen Metro Layout (400×240 + 320×240):**
-  - **Top Screen:** Now Playing tile, metadata, live 7-band PCM audio visualizer, thin Metro accent progress bar, and toggleable **synced karaoke lyrics** (`Y`).
-  - **Bottom Screen:** Touch-friendly Metro Pivot tabs (`queue`, `home`, `sd card`, `search`, `settings`), native 3DS software keyboard (`swkbd`) search, and circular Metro Application Bar.
+- **Dual-Screen Frutiger Aero Layout (`400×240` + `320×240`):**
+  - **Top Screen (`400×240`):** Translucent Aero Glass frames (1px dark outer border + 1px inner white specular rim + 50% split-gloss), jewel-cased album art (with KDE Oxygen glossy disc fallback), live 7-band green/aqua glossy equalizer with floating peaks, luminous Windows 7 green/aqua progress bar, and toggleable **synced karaoke lyrics** (`Y`).
+  - **Bottom Screen (`320×240`):** Direct 6-tab glossy Aero header (`Queue`, `Home`, `Library`, `SD Card`, `Search`, `Settings`), bright frosted-white content pane with Windows 7 `#7da2ce` ice-blue selection highlights, Aero scrollbar, native 3DS software keyboard (`swkbd`) search, and sculpted Aero Glass transport bar with POV-Ray 3D glass orbs.
+  - **Selectable Wallpapers (`Settings → Aero Wallpaper`):** Raytraced **Aero Aurora** (default) plus two `CC BY 4.0` **Asadal** backdrops (*Water Buds* & *Eco Park*). See [CREDITS.md](CREDITS.md) for full asset attribution.
 - **Online + Offline Audio:**
   - Streams and caches YouTube Music tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
   - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), and `.wav` files directly from your SD card with matching `.lrc` lyrics — 100% offline with Wi-Fi off.

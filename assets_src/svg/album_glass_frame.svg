@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="124" height="124" viewBox="0 0 124 124">
+  <defs>
+    <linearGradient id="fr" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.72"/>
+      <stop offset="49%" stop-color="#d2f0ff" stop-opacity="0.46"/>
+      <stop offset="51%" stop-color="#8cc9e8" stop-opacity="0.44"/>
+      <stop offset="100%" stop-color="#d6f4ff" stop-opacity="0.62"/>
+    </linearGradient>
+  </defs>
+  <rect x="1.5" y="1.5" width="121" height="121" rx="6" ry="6" fill="url(#fr)"/>
+  <!-- Inner recessed art well border -->
+  <rect x="5.5" y="5.5" width="113" height="113" rx="2.5" ry="2.5" fill="#0d2942" fill-opacity="0.22" stroke="#18476e" stroke-opacity="0.70" stroke-width="1"/>
+  <!-- 1px dark outer border -->
+  <rect x="0.5" y="0.5" width="123" height="123" rx="6.5" ry="6.5" fill="none" stroke="#0b3154" stroke-opacity="0.85" stroke-width="1"/>
+  <!-- 1px inner white specular rim -->
+  <rect x="1.5" y="1.5" width="121" height="121" rx="5.5" ry="5.5" fill="none" stroke="#ffffff" stroke-opacity="0.90" stroke-width="1"/>
+</svg>

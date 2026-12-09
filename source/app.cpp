@@ -258,6 +258,8 @@ void App::run() {
         rs.visiblePlaylists = &m_playlists;
         rs.inPlaylistDetail = m_inPlaylistDetail;
         rs.openPlaylistTitle = m_openPlaylistTitle;
+        rs.queueIndex = m_queueIndex;
+        rs.queueCount = static_cast<int>(m_queue.size());
         rs.searchQuery = m_searchQuery;
         rs.statusBanner = m_statusBanner;
         rs.cacheSizeLabel = m_cacheSizeLabel;
@@ -385,21 +387,29 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
 void App::handleTouch(const touchPosition& touch) {
     float tx = static_cast<float>(touch.px);
     float ty = static_cast<float>(touch.py);
+    bool aero = (m_settings.uiTheme == UiTheme::FrutigerAero);
 
-    // 1. Sliding Metro Pivot Header (y: 0 .. 32)
-    if (ty <= theme::BOT_PIVOT_H) {
-        int activeIdx = static_cast<int>(m_activeTab);
+    // 1. Top Tab Bar (Direct 6-tab Aero bar or Sliding Metro Pivot Header)
+    float tabBarH = aero ? theme::AERO_TAB_H : theme::BOT_PIVOT_H;
+    if (ty <= tabBarH) {
         int tabCount = static_cast<int>(PivotTab::Count);
-        if (tx > 76.0f) {
-            int offset = 1 + static_cast<int>((tx - 76.0f) / 62.0f);
-            if (offset < 1) offset = 1;
-            if (offset > 4) offset = 4;
-            switchTab(static_cast<PivotTab>((activeIdx + offset) % tabCount));
+        if (aero) {
+            int tapped = static_cast<int>(tx / (theme::BOT_WIDTH / static_cast<float>(tabCount)));
+            tapped = std::max(0, std::min(tabCount - 1, tapped));
+            switchTab(static_cast<PivotTab>(tapped));
+        } else {
+            int activeIdx = static_cast<int>(m_activeTab);
+            if (tx > 76.0f) {
+                int offset = 1 + static_cast<int>((tx - 76.0f) / 62.0f);
+                if (offset < 1) offset = 1;
+                if (offset > 4) offset = 4;
+                switchTab(static_cast<PivotTab>((activeIdx + offset) % tabCount));
+            }
         }
         return;
     }
 
-    // 2. Metro Application Bar (y: 196 .. 240)
+    // 2. Bottom Transport Bar (y: 196 .. 240)
     float barTop = theme::BOT_HEIGHT - theme::BOT_APPBAR_H;
     if (ty >= barTop) {
         if (tx < 90.0f) {
@@ -416,25 +426,26 @@ void App::handleTouch(const touchPosition& touch) {
     }
 
     // 3. Sub-header taps (Search box or Playlist back bar)
-    float bodyY = theme::BOT_PIVOT_H + 4.0f;
+    float bodyY = aero ? theme::AERO_LIST_TOP : (theme::BOT_PIVOT_H + 4.0f);
+    float rowH  = aero ? theme::AERO_ROW_H : theme::ROW_HEIGHT;
     float listStartY = bodyY;
-    int maxRows = theme::VISIBLE_ROWS;
+    int maxRows = aero ? theme::AERO_VIS_ROWS : theme::VISIBLE_ROWS;
     if (m_activeTab == PivotTab::Search) {
         if (ty >= bodyY && ty <= bodyY + 28.0f) {
             triggerSearchKeyboard();
             return;
         }
-        listStartY = bodyY + 30.0f;
-        maxRows = 3;
+        listStartY = aero ? theme::AERO_LIST_SUB_Y : (bodyY + 30.0f);
+        maxRows = aero ? theme::AERO_SUB_ROWS : 3;
     } else if (m_activeTab == PivotTab::Library && m_inPlaylistDetail) {
-        if (ty >= bodyY && ty <= bodyY + 26.0f) {
+        if (ty >= bodyY && ty <= bodyY + 28.0f) {
             m_inPlaylistDetail = false;
             m_selectedIndex = 0;
             m_scrollOffset = 0;
             return;
         }
-        listStartY = bodyY + 28.0f;
-        maxRows = 3;
+        listStartY = aero ? theme::AERO_LIST_SUB_Y : (bodyY + 28.0f);
+        maxRows = aero ? theme::AERO_SUB_ROWS : 3;
     } else if (m_activeTab == PivotTab::Library && !YtmAuth::isSignedIn()) {
         reloadAccount();
         return;
@@ -442,7 +453,7 @@ void App::handleTouch(const touchPosition& touch) {
 
     // 4. List row tap
     if (ty >= listStartY) {
-        int row = static_cast<int>((ty - listStartY) / theme::ROW_HEIGHT);
+        int row = static_cast<int>((ty - listStartY) / rowH);
         if (row >= 0 && row < maxRows) {
             int idx = m_scrollOffset + row;
             if (idx >= 0 && idx < currentListCount()) {
@@ -474,14 +485,20 @@ void App::activateSelectedItem() {
                 m_settings.uiTheme = (m_settings.uiTheme == UiTheme::FrutigerAero)
                     ? UiTheme::Metro : UiTheme::FrutigerAero;
                 break;
-            case 1: reloadAccount(); return;
-            case 2: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
-            case 3: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
-            case 4: m_settings.offlineOnly = !m_settings.offlineOnly; break;
-            case 5: m_settings.shuffle = !m_settings.shuffle; break;
-            case 6: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
-            case 7: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
-            case 8: {
+            case 1: {
+                int cnt = static_cast<int>(AeroWallpaper::Count);
+                int next = (static_cast<int>(m_settings.wallpaper) + 1) % cnt;
+                m_settings.wallpaper = static_cast<AeroWallpaper>(next);
+                break;
+            }
+            case 2: reloadAccount(); return;
+            case 3: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
+            case 4: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
+            case 5: m_settings.offlineOnly = !m_settings.offlineOnly; break;
+            case 6: m_settings.shuffle = !m_settings.shuffle; break;
+            case 7: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
+            case 8: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
+            case 9: {
                 int n = SdLibrary::clearCache();
                 refreshCacheSizeLabel();
                 m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
@@ -890,7 +907,7 @@ const std::vector<Track>* App::currentList() const {
 }
 
 int App::currentListCount() const {
-    if (m_activeTab == PivotTab::Settings) return 9;
+    if (m_activeTab == PivotTab::Settings) return 10;
     if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
         return YtmAuth::isSignedIn() ? static_cast<int>(m_playlists.size()) : 0;
     }

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="112" height="112" viewBox="0 0 112 112">
+  <defs>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0.25" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.52"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <!-- Classic 2007 jewel-case curved diagonal reflection -->
+  <path d="M 0 0 L 112 0 L 112 40 C 76 54, 38 62, 0 58 Z" fill="url(#sheen)"/>
+  <rect x="0.5" y="0.5" width="111" height="111" rx="2" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1"/>
+</svg>

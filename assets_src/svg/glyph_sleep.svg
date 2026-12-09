@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="dn" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d3a63"/>
+      <stop offset="55%" stop-color="#144e80"/>
+      <stop offset="100%" stop-color="#082440"/>
+    </linearGradient>
+  </defs>
+  <path d="M 148 68 A 60 60 0 1 0 190 166 A 46 46 0 1 1 148 68 Z" fill="url(#dn)"/>
+  <polygon points="164,84 169,96 182,97 172,105 175,118 164,111 153,118 156,105 146,97 159,96" fill="url(#dn)"/>
+</svg>

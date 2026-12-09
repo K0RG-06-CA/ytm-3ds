@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="52" height="24" viewBox="0 0 52 24">
+  <defs>
+    <linearGradient id="tTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8cd8ff"/>
+      <stop offset="100%" stop-color="#2fa2e8"/>
+    </linearGradient>
+    <linearGradient id="tBot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0a65b0"/>
+      <stop offset="68%" stop-color="#1180d4"/>
+      <stop offset="100%" stop-color="#3bc8f5"/>
+    </linearGradient>
+    <clipPath id="tc"><rect x="1.5" y="1.5" width="49" height="21" rx="3.5"/></clipPath>
+  </defs>
+  <g clip-path="url(#tc)">
+    <rect x="1" y="1" width="50" height="11" fill="url(#tTop)"/>
+    <rect x="1" y="12" width="50" height="11" fill="url(#tBot)"/>
+  </g>
+  <rect x="0.5" y="0.5" width="51" height="23" rx="4" fill="none" stroke="#072e54" stroke-width="1"/>
+  <rect x="1.5" y="1.5" width="49" height="21" rx="3" fill="none" stroke="#ffffff" stroke-opacity="0.80" stroke-width="1"/>
+</svg>

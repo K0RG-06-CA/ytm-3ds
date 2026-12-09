@@ -65,6 +65,13 @@ enum class UiTheme : int {
     Metro        = 1
 };
 
+enum class AeroWallpaper : int {
+    Aurora      = 0,
+    AsadalWater = 1,
+    AsadalEco   = 2,
+    Count       = 3
+};
+
 struct AppSettings {
     bool pocketModeEnabled   = true;  // Keep playing + LCD off when lid closes
     bool pocketShoulderSkip  = true;  // Allow L/R track skip while lid is closed
@@ -72,6 +79,7 @@ struct AppSettings {
     bool shuffle             = false;
     RepeatMode repeat        = RepeatMode::All;
     UiTheme uiTheme          = UiTheme::FrutigerAero;
+    AeroWallpaper wallpaper  = AeroWallpaper::Aurora;
     int accentIndex          = 0;     // 0=YTM Red, 1=WP Cyan, 2=Lime, 3=Amber, 4=Magenta, 5=Violet
 };
 

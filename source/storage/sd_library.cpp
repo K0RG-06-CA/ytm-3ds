@@ -351,6 +351,11 @@ void SdLibrary::loadSettings(AppSettings& settings) {
         json_int_t raw = json_integer_value(v);
         settings.uiTheme = static_cast<UiTheme>(((raw % 2) + 2) % 2);
     }
+    if ((v = json_object_get(root, "wallpaper")) && json_is_integer(v)) {
+        json_int_t raw = json_integer_value(v);
+        int cnt = static_cast<int>(AeroWallpaper::Count);
+        settings.wallpaper = static_cast<AeroWallpaper>(((raw % cnt) + cnt) % cnt);
+    }
 
     json_decref(root);
 }
@@ -367,6 +372,7 @@ void SdLibrary::saveSettings(const AppSettings& settings) {
     json_object_set_new(root, "repeat", json_integer(static_cast<int>(settings.repeat)));
     json_object_set_new(root, "accentIndex", json_integer(settings.accentIndex));
     json_object_set_new(root, "uiTheme", json_integer(static_cast<int>(settings.uiTheme)));
+    json_object_set_new(root, "wallpaper", json_integer(static_cast<int>(settings.wallpaper)));
 
     std::string tmpPath = std::string(kSettingsPath) + ".tmp";
     if (json_dump_file(root, tmpPath.c_str(), JSON_INDENT(2)) == 0) {
