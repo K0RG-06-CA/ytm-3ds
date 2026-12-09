@@ -40,6 +40,7 @@ struct NetJob {
 struct NetResult {
     NetJobType type = NetJobType::None;
     uint32_t seq = 0;
+    uint32_t generation = 0;
     bool ok = false;
     bool cancelled = false;
     std::string error;
@@ -70,6 +71,7 @@ public:
 
     uint32_t enqueue(NetJob job);
     void cancelAll();
+    void cancelStreamOnly();
 
     bool isBusy() const { return m_busy.load(); }
     std::string progressText() const;

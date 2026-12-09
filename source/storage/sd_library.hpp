@@ -29,7 +29,7 @@ public:
     static void saveSettings(const AppSettings& settings);
 
     static uint64_t getCacheSizeBytes(std::atomic<bool>* cancelFlag = nullptr);
-    static int clearCache();
+    static int clearCache(std::atomic<bool>* cancelFlag = nullptr);
 };
 
 } // namespace ytm

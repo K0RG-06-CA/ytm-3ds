@@ -52,6 +52,7 @@ private:
     void loadCoverArtLocal(const Track& track);
     void enqueueLyricsIfNeeded();
     void refreshCacheSizeLabel();
+    uint32_t enqueueJob(NetJob job);
     void enqueueSdScan();
     void setCacheSizeLabel(uint64_t bytes);
     void processAptSuspend();

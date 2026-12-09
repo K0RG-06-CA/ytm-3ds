@@ -45,9 +45,9 @@ private:
 
     // Lifecycle flags below are main-thread-only (init/shutdown/playFile/stop
     // all run on the main thread); the decode thread touches only atomics.
-    bool m_initialized = false;
-    bool m_ndspReady = false;
-    bool m_mpg123Ready = false;
+    std::atomic<bool> m_initialized{false};
+    std::atomic<bool> m_ndspReady{false};
+    std::atomic<bool> m_mpg123Ready{false};
     Thread m_thread = nullptr;
 
     std::atomic<bool> m_running{false};

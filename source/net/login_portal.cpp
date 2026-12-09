@@ -33,10 +33,13 @@ void zeroizeStr(std::string& s) {
 }
 
 bool constantTimeEq(const std::string& a, const std::string& b) {
-    if (a.size() != b.size() || a.empty()) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    if (a.empty() && b.empty()) return false;
+    unsigned char diff = (a.size() != b.size()) ? 1 : 0;
+    size_t n = a.size() > b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0;
+        unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(ca ^ cb);
     }
     return diff == 0;
 }
@@ -312,8 +315,12 @@ bool hasTransferEncoding(const std::string& hdrs) {
     while (p < hdrs.size()) {
         size_t nl = hdrs.find("\r\n", p);
         std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
-        if (line.size() > 17 && strncasecmp(line.c_str(), "Transfer-Encoding:", 18) == 0) {
-            return true;
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string name = trimAscii(line.substr(0, colon));
+            if (name.size() == 17 && strncasecmp(name.c_str(), "Transfer-Encoding", 17) == 0) {
+                return true;
+            }
         }
         if (nl == std::string::npos) break;
         p = nl + 2;
@@ -397,8 +404,9 @@ void LoginPortal::stop() {
     m_url.clear();
     zeroizeStr(m_pin);
     zeroizeStr(m_initialProxyToken);
+    zeroizeStr(m_initialProxyUrl);
     zeroizeStr(m_submittedProxyToken);
-    m_submittedProxyUrl.clear();
+    zeroizeStr(m_submittedProxyUrl);
     m_hasSubmittedProxy = false;
 }
 
@@ -565,8 +573,13 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     }
 
     if (reqLine.rfind("POST /login ", 0) == 0) {
-        if (req.size() < headerEnd + 4 + contentLength) {
+        if (clCount != 1 || req.size() < headerEnd + 4 + contentLength) {
             sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Incomplete body</body></html>");
+            return false;
+        }
+        if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+            sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Portal expired</body></html>");
+            outMsg = "Wi-Fi Portal expired (3 min timeout)";
             return false;
         }
         std::string body = req.substr(headerEnd + 4, contentLength);
@@ -574,8 +587,11 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
         std::string cookiesText = trimAscii(extractFormField(body, "cookies"));
         std::string proxyUrl = trimAscii(extractFormField(body, "proxy_url"));
         std::string proxyToken = trimAscii(extractFormField(body, "proxy_token"));
+        zeroizeStr(body);
 
-        if (!constantTimeEq(submittedPin, m_pin)) {
+        bool pinOk = constantTimeEq(submittedPin, m_pin);
+        zeroizeStr(submittedPin);
+        if (!pinOk) {
             ++m_failedAttempts;
             int left = kMaxPinAttempts - m_failedAttempts;
             std::string err = (left > 0)
@@ -614,7 +630,10 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
         if (!cookiesText.empty()) {
             SdLibrary::ensureDirectories();
             std::string err;
-            if (YtmAuth::saveAndLoadRaw(cookiesText, &err)) {
+            bool savedOk = YtmAuth::saveAndLoadRaw(cookiesText, &err);
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
+            if (savedOk) {
                 sendHttpResponse(clientFd, 200, "OK",
                                  buildSuccessPage(hasProxy
                                      ? "YouTube Music account and Stream Proxy saved on your 3DS / 2DS."

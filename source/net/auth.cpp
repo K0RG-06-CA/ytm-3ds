@@ -377,11 +377,13 @@ bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError)
         if (outError) *outError = "Could not write cookies.txt to SD card";
         return false;
     }
+    size_t expectedBytes = normalized.size();
     size_t wrote = fwrite(normalized.data(), 1, normalized.size(), fp);
-    fclose(fp);
+    bool flushOk = (fflush(fp) == 0 && fsync(fileno(fp)) == 0);
+    bool closeOk = (fclose(fp) == 0);
     zeroizeString(normalized);
 
-    if (wrote == 0) {
+    if (wrote != expectedBytes || !flushOk || !closeOk) {
         secureDeleteFile(tmpPath.c_str());
         for (auto& kv : cookies) zeroizeString(kv.second);
         if (outError) *outError = "Failed writing cookies.txt to SD card";

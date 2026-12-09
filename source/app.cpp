@@ -101,12 +101,12 @@ void App::shutdown() {
     m_netWorker.stop();
 
     setBacklightsOff(false);
+
+    m_player.shutdown();
     if (m_sleepDisabled) {
         aptSetSleepAllowed(true);
         m_sleepDisabled = false;
     }
-
-    m_player.shutdown();
     SdLibrary::saveSettings(m_settings);
     m_coverArt.clear();
     if (m_rendererReady) {
@@ -150,9 +150,7 @@ void App::processAptSuspend() {
         }
         m_netWorker.cancelAll();
         m_loginPortal.stop();
-        if (m_backlightsOff) {
-            setBacklightsOff(false);
-        }
+        // Backlights stay as-is during suspend; ONRESTORE powers them on.
         m_manualScreenOff = false;
         if (m_sleepDisabled) {
             aptSetSleepAllowed(true);
@@ -369,6 +367,7 @@ void App::pollWorkerResults() {
                 break;
 
             case NetJobType::ScanSdLibrary:
+                if (res.cancelled) break;
                 m_sdTracks = std::move(res.tracks);
                 setCacheSizeLabel(res.cacheBytes);
                 if (m_sdScanInitialPending) {
@@ -386,6 +385,7 @@ void App::pollWorkerResults() {
                 break;
 
             case NetJobType::FetchCacheSize:
+                if (res.cancelled) break;
                 setCacheSizeLabel(res.cacheBytes);
                 break;
 
@@ -721,13 +721,13 @@ void App::handleTouch(const touchPosition& touch) {
             tapped = std::max(0, std::min(tabCount - 1, tapped));
             switchTab(static_cast<PivotTab>(tapped));
         } else {
-            // Metro pivot draws all 6 tabs in rotated order, 52px slots from x=8.
+            // Metro pivot draws all 6 tabs in fixed order, 52px slots from x=8.
             int activeIdx = static_cast<int>(m_activeTab);
             int slot = static_cast<int>((tx - 8.0f) / 52.0f);
             if (slot < 0) slot = 0;
             if (slot > tabCount - 1) slot = tabCount - 1;
-            if (slot > 0) {
-                switchTab(static_cast<PivotTab>((activeIdx + slot) % tabCount));
+            if (slot != activeIdx) {
+                switchTab(static_cast<PivotTab>(slot));
             }
         }
         return;
@@ -863,9 +863,10 @@ void App::activateSelectedItem() {
             case 11: {
                 NetJob job;
                 job.type = NetJobType::ClearCache;
-                m_netWorker.enqueue(std::move(job));
-                m_statusBanner = "Clearing cache...";
-                m_statusTimerFrames = 150;
+                if (enqueueJob(std::move(job)) != 0) {
+                    m_statusBanner = "Clearing cache...";
+                    m_statusTimerFrames = 150;
+                }
                 return;
             }
             default: break;
@@ -924,6 +925,9 @@ void App::playTrack(Track track) {
     // If online track is not cached yet, buffer asynchronously on background worker
     if (track.localPath.empty() && track.source == TrackSource::YouTubeMusic) {
         if (m_settings.offlineOnly || !m_wifiConnected) {
+            // Supersede any in-flight stream so its completion cannot play.
+            m_activeStreamSeq = 0;
+            m_netWorker.cancelStreamOnly();
             m_statusBanner = "Offline mode: track not cached on SD";
             m_statusTimerFrames = 180;
             return;
@@ -940,6 +944,7 @@ void App::playTrack(Track track) {
     }
 
     m_activeStreamSeq = 0;
+    m_netWorker.cancelStreamOnly();
     startPlaybackLocal(track);
 }
 
@@ -953,9 +958,10 @@ void App::startPlaybackLocal(const Track& track) {
     m_statusBanner.clear();
     m_statusTimerFrames = 0;
 
-    // Load local/cached cover art and local .lrc immediately (zero network wait)
+    // Cover texture upload must stay on the render thread, but lyric file
+    // IO/parse runs on the worker (FetchLyrics checks the local .lrc first).
     loadCoverArtLocal(track);
-    m_currentLyrics = SdLibrary::loadLyricsForTrack(track);
+    enqueueLyricsIfNeeded();
 
     // Fetch uncached cover art in the background without blocking UI
     if (!m_coverArt.isLoaded() && track.source == TrackSource::YouTubeMusic &&
@@ -964,10 +970,6 @@ void App::startPlaybackLocal(const Track& track) {
         covJob.type = NetJobType::FetchCover;
         covJob.track = track;
         m_netWorker.enqueue(std::move(covJob));
-    }
-
-    if (m_showLyrics) {
-        enqueueLyricsIfNeeded();
     }
 }
 
@@ -1030,7 +1032,7 @@ void App::triggerSearchKeyboard() {
         NetJob job;
         job.type = NetJobType::SearchSongs;
         job.query = m_searchQuery;
-        m_netWorker.enqueue(std::move(job));
+        enqueueJob(std::move(job));
     }
 }
 
@@ -1042,7 +1044,7 @@ void App::loadHomeFeed() {
     }
     NetJob job;
     job.type = NetJobType::FetchHomeFeed;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::loadLibraryPlaylists() {
@@ -1057,7 +1059,7 @@ void App::loadLibraryPlaylists() {
     }
     NetJob job;
     job.type = NetJobType::FetchLibraryPlaylists;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::openPlaylist(int index) {
@@ -1072,7 +1074,7 @@ void App::openPlaylist(int index) {
     job.type = NetJobType::FetchPlaylistTracks;
     job.query = pl.browseId;
     job.title = pl.title;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::downloadSelectedTrack() {
@@ -1092,7 +1094,7 @@ void App::downloadSelectedTrack() {
     NetJob job;
     job.type = NetJobType::DownloadTrack;
     job.track = tr;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::downloadSelectedPlaylist() {
@@ -1110,7 +1112,7 @@ void App::downloadSelectedPlaylist() {
     job.type = NetJobType::DownloadPlaylist;
     job.query = pl.browseId;
     job.title = pl.title;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::reloadAccount() {
@@ -1149,12 +1151,27 @@ void App::loadCoverArtLocal(const Track& track) {
 
 void App::enqueueLyricsIfNeeded() {
     if (!m_hasTrack || !m_currentLyrics.empty() || m_lyricsFetchedOnline) return;
-    if (m_settings.offlineOnly || !m_wifiConnected) return;
-    m_lyricsFetchedOnline = true;
+    // Offline still allows the worker job: it resolves local .lrc files
+    // first and only touches the network for online tracks.
+    if ((m_settings.offlineOnly || !m_wifiConnected) &&
+        m_currentTrack.source == TrackSource::YouTubeMusic && m_currentTrack.localPath.empty()) {
+        return;
+    }
     NetJob job;
     job.type = NetJobType::FetchLyrics;
     job.track = m_currentTrack;
-    m_netWorker.enqueue(std::move(job));
+    if (m_netWorker.enqueue(std::move(job)) != 0) {
+        m_lyricsFetchedOnline = true; // latch only after acceptance
+    }
+}
+
+uint32_t App::enqueueJob(NetJob job) {
+    uint32_t seq = m_netWorker.enqueue(std::move(job));
+    if (seq == 0) {
+        m_statusBanner = "Busy — try again in a moment";
+        m_statusTimerFrames = 150;
+    }
+    return seq;
 }
 
 void App::enqueueSdScan() {

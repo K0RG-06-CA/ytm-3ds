@@ -368,9 +368,9 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
                 if (tr.artist.empty()) tr.artist = "YouTube Music";
                 if (!tr.title.empty()) {
                     out.push_back(std::move(tr));
+                    return;
                 }
             }
-            return;
         }
 
         const char* key = nullptr;
@@ -916,6 +916,10 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
 
     std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
+        if (cancelFlag && cancelFlag->load()) {
+            if (outError) *outError = "Cancelled";
+            return false;
+        }
         std::string err;
         if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err, cancelFlag)) {
             return true;
@@ -1089,6 +1093,7 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track, std::atomic
     HttpResponse resp = HttpClient::get(url, {"Accept: application/json"}, 10, cancelFlag);
     if (!resp.ok()) return {};
 
+    if (!jsonNestingOk(resp.body)) return {};
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root || !json_is_object(root)) {
@@ -1112,6 +1117,19 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track, std::atomic
     return SdLibrary::parseLrcText(lrc);
 }
 
+namespace {
+
+bool isJpegFile(const std::string& path) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    unsigned char hdr[3]{};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    return n == 3 && hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF;
+}
+
+} // namespace
+
 std::string YtmApi::fetchThumbnailToCache(const Track& track, std::atomic<bool>* cancelFlag) {
     if (!isValidVideoId(track.id)) return {};
     SdLibrary::ensureDirectories();
@@ -1119,7 +1137,8 @@ std::string YtmApi::fetchThumbnailToCache(const Track& track, std::atomic<bool>*
     std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
                             SdLibrary::sanitizeFilename(track.id) + ".jpg";
     struct stat st {};
-    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256) {
+    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256 &&
+        isJpegFile(cachePath)) {
         return cachePath;
     }
 
@@ -1129,8 +1148,20 @@ std::string YtmApi::fetchThumbnailToCache(const Track& track, std::atomic<bool>*
     }
     if (!isAllowedThumbnailUrl(url)) return {};
 
-    if (HttpClient::downloadToFile(url, cachePath, HttpClient::kMaxThumbnailBytes,
+    std::string probePath = cachePath + ".probe";
+    if (HttpClient::downloadToFile(url, probePath, HttpClient::kMaxThumbnailBytes,
                                    cancelFlag, nullptr, nullptr)) {
+        if (!isJpegFile(probePath)) {
+            remove(probePath.c_str());
+            return {};
+        }
+        if (rename(probePath.c_str(), cachePath.c_str()) != 0) {
+            remove(cachePath.c_str());
+            if (rename(probePath.c_str(), cachePath.c_str()) != 0) {
+                remove(probePath.c_str());
+                return {};
+            }
+        }
         return cachePath;
     }
     return {};

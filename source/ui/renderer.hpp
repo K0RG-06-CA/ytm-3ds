@@ -83,6 +83,7 @@ private:
     void drawTextGlassRight(float rightX, float y, float scale, const std::string& text);
     void drawTextGlassCentered(float centerX, float y, float scale, const std::string& text);
 
+    void drawMetroScrollbar(float topY, int total, int rowsShown, int safeScroll, u32 accent);
     void drawCircleOutline(float cx, float cy, float r, float thickness, u32 color, u32 fillColor);
     void drawIconCentered(size_t iconIdx, float cx, float cy, float size);
     void drawAeroSprite(size_t idx, float x, float y, float z, float w, float h);

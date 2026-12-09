@@ -465,12 +465,13 @@ uint64_t SdLibrary::getCacheSizeBytes(std::atomic<bool>* cancelFlag) {
     return total;
 }
 
-int SdLibrary::clearCache() {
+int SdLibrary::clearCache(std::atomic<bool>* cancelFlag) {
     int removed = 0;
     DIR* dir = opendir(kCacheDir);
     if (!dir) return 0;
     struct dirent* ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
+        if (cancelFlag && cancelFlag->load()) break;
         if (ent->d_name[0] == '.') continue;
         std::string full = std::string(kCacheDir) + "/" + ent->d_name;
         if (remove(full.c_str()) == 0) {

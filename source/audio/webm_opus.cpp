@@ -839,14 +839,18 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
                     int16_t relTc = static_cast<int16_t>(
                         (static_cast<uint16_t>(hdr[hpos]) << 8) |
                         static_cast<uint16_t>(hdr[hpos + 1]));
-                    int64_t blockMs = m_curClusterTimeMs +
-                        (static_cast<int64_t>(relTc) * static_cast<int64_t>(m_timecodeScaleNs)) / 1000000LL;
+                    int64_t relMs = mulDivSat(static_cast<int64_t>(relTc),
+                                              static_cast<int64_t>(m_timecodeScaleNs), 1000000LL);
+                    int64_t blockMs = m_curClusterTimeMs;
+                    if (relMs > 0 && blockMs > INT64_MAX - relMs) blockMs = INT64_MAX;
+                    else if (relMs < 0 && blockMs < INT64_MIN - relMs) blockMs = INT64_MIN;
+                    else blockMs += relMs;
                     if (blockMs >= preRollMs) {
                         if (!seekPos(m_fp, elemStart)) return false;
                         int64_t skipMs = std::max<int64_t>(0, targetMs - blockMs);
                         int extraPreSkip = (blockMs <= 0 && m_curClusterTimeMs == 0) ? m_preSkipSamples : 0;
                         m_preSkipRemaining = static_cast<int>(
-                            std::min<int64_t>(skipMs * 48LL + extraPreSkip, 48000LL));
+                            std::min<int64_t>(mulDivSat(skipMs, 48LL, 1LL) + extraPreSkip, 48000LL));
                         actualFrame = (blockMs > targetMs) ? mulDivSat(blockMs, 48LL, 1LL) : targetFrame;
                         foundBlock = true;
                         break;
