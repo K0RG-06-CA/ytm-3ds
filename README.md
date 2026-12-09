@@ -1,6 +1,6 @@
 # YTM-3DS
 
-A native YouTube Music and offline MP3 player for the Nintendo New 2DS XL and New 3DS. It uses a Win Vista UI built with POV-Ray 3.7, Inkscape, and ImageMagick alongside the 3DS system font (Rodin) and hardware button glyphs. A Metro theme toggle is available in Settings.
+A native YouTube Music and offline MP3 player for the Nintendo 3DS and 2DS (including New 3DS / New 2DS XL). It uses a Win Vista UI built with POV-Ray 3.7, Inkscape, and ImageMagick alongside the 3DS system font (Rodin) and hardware button glyphs. A Metro theme toggle is available in Settings.
 
 ## Features
 
@@ -17,7 +17,7 @@ A native YouTube Music and offline MP3 player for the Nintendo New 2DS XL and Ne
   - Streams and caches YouTube Music tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
   - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), and `.wav` files directly from your SD card with matching `.lrc` lyrics — 100% offline with Wi-Fi off.
 
-## Installation on New 2DS XL / 3DS
+## Installation on 3DS / 2DS
 
 1. Copy `ytm-3ds.3dsx` to `sdmc:/3ds/ytm-3ds/ytm-3ds.3dsx`.
 2. *(Optional for offline music)* Copy `.mp3`, `.opus`, `.ogg`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.

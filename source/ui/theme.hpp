@@ -6,7 +6,7 @@
 namespace ytm {
 
 // Win Vista (Windows glass + Windows Mobile 6 QVGA) & Metro (WP7 2010)
-// design tokens tailored for Nintendo New 2DS XL / 3DS LCDs (400x240 top, 320x240 bottom)
+// design tokens tailored for Nintendo 3DS / 2DS LCDs (400x240 top, 320x240 bottom)
 // using the native Nintendo 3DS System Font (Rodin) and hardware glyphs.
 namespace theme {
 
