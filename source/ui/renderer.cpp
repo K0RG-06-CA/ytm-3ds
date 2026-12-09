@@ -621,7 +621,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
     if (state.activeTab == PivotTab::Settings) {
         struct SettingRow {
             const char* label;
-            const char* sub;
+            std::string sub;
             std::string value;
             bool isToggle;
             bool on;

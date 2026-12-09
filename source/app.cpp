@@ -1,6 +1,7 @@
 #include "app.hpp"
 #include "net/auth.hpp"
 #include "net/http.hpp"
+#include "net/ytm_api.hpp"
 #include "storage/sd_library.hpp"
 #include "ui/theme.hpp"
 
