@@ -1,57 +1,45 @@
-# YTM-3DS Companion
+# YTM-3DS Companion (Rust, Phase 1 skeleton)
 
-Desktop companion app for **[YTM-3DS](https://github.com/K0RG-06-CA/ytm-3ds)** (Nintendo 3DS / 2DS).
+Native Rust desktop companion for **[YTM-3DS](https://github.com/K0RG-06-CA/ytm-3ds)** (Nintendo 3DS / 2DS), matching the YTM-3DS v1.1.0 wire contracts on `main`.
 
-Styled with the same **Win Vista (Frutiger Aero)** Aurora glass look as YTM-3DS, with a one-click live toggle to **Metro**.
+Phase 1 is a working skeleton with clean module seams. The Win Vista (Frutiger Aero) visual styling and the GitHub Actions Windows `.exe` CI workflow land in Phase 2 — all colors, fonts, spacing, and asset paths stay isolated in `src/theme.rs` until then.
 
-## What it does
+## Tabs
 
-1. **Stream Proxy** — Runs a local LAN audio proxy (`GET /health`, `GET /stream/<videoId>`) backed by `yt-dlp` so your 3DS can stream YouTube Music over Wi-Fi without PO-token / `signatureCipher` / SABR failures. Includes a token-authenticated endpoint, on-disk audio cache, and one-click `yt-dlp` updates.
-2. **Connect 3DS** — Sends your proxy URL, proxy token, and YouTube-only auth cookies (`SAPISID`, `__Secure-3PAPISID`, etc.) straight to the 3DS Wi-Fi Sign-In screen (`POST http://<3DS-IP>:8080/login`) using the 6-digit PIN shown on your console. Supports Firefox, Chrome, Edge, Brave, or a local `cookies.txt` file.
-3. **SD Sync & Player** — Downloads individual tracks or full YouTube Music playlists as 3DS-compatible `.webm` (Opus) or `.mp3` files straight into your 3DS SD card's `sdmc:/music/` folder (or any local folder), with a built-in PC preview player (play, pause, stop, seek, volume).
+1. **Stream Proxy** — Local LAN audio proxy (`GET /health`, `GET /stream/<videoId>`, default port 8787) backed by `yt-dlp`, with `X-Proxy-Token` auth (constant-time compare), an on-disk cache, magic-byte audio validation (WebM/Ogg/MP3/WAV only, 64 MB cap), and `yt-dlp --version` / `-U` helpers.
+2. **Connect 3DS** — `POST http://<3DS-IP>:8080/login` with the 6-digit PIN, proxy URL/token, and allowlisted YouTube auth cookies (from `cookies.txt` or `yt-dlp --cookies-from-browser`).
+3. **SD Sync & Player** — Downloads tracks/playlists as `.webm` (Opus) or `.mp3` via `yt-dlp` into a chosen folder (e.g. `sdmc:/music/` on the SD card), FAT-sanitized filenames (max 80 chars, extension preserved), plus a `rodio` preview player (Play / Pause / Stop / Volume).
 
-## Quick start
+## Requirements
 
-### Option A: Windows standalone `.exe` (easiest)
+- Rust (edition 2021): `cargo build`
+- `yt-dlp` on PATH for proxy extraction, downloads, and browser cookies: `winget install yt-dlp.yt-dlp`
 
-1. Download **`YTM-3DS-Companion-windows.exe`** from the [GitHub Actions artifacts](https://github.com/K0RG-06-CA/ytm-3ds/actions/workflows/build-companion.yml) or [Releases](https://github.com/K0RG-06-CA/ytm-3ds/releases).
-2. Double-click to launch — no Python install required.
-3. For **Stream Proxy** and **SD Sync** downloads, make sure `yt-dlp` is installed on your PATH (e.g. `winget install yt-dlp.yt-dlp`).
-
-### Option B: Run from Python source (Windows / macOS / Linux)
+## Run & test
 
 ```bash
-git clone -b companion https://github.com/K0RG-06-CA/ytm-3ds.git ytm3ds-companion
-cd ytm3ds-companion
-pip install yt-dlp pygame
-python -m ytm3ds_companion
+cargo run
+cargo test
 ```
 
-> `pygame` is optional — it only powers the built-in PC preview player in the **SD Sync & Player** tab.
+Config persists in the OS user config dir as `config.json` (never the repo root or `System32`).
 
-## Connecting to YTM-3DS (`v1.1.0+`)
+## Layout
 
-1. Open **YTM-3DS Companion** on your PC and click **Start Proxy** on the **Stream Proxy** tab.
-2. On your Nintendo 3DS / 2DS, open **YTM-3DS** → **Settings** → **Wi-Fi Sign-In** (note the IP address and 6-digit PIN).
-3. In the companion app's **Connect 3DS** tab, enter the 3DS IP and 6-digit PIN, pick your browser (or `cookies.txt`), and click **Connect 3DS**.
-4. Done! Your 3DS saves the proxy URL, token, and YouTube cookies automatically.
-
-## Offline playlists (no proxy needed)
-
-1. Plug your 3DS SD card into your PC (or download to a local folder and copy later).
-2. Open the **SD Sync & Player** tab, point **Save to folder** to `sdmc:/music/` on your SD card, paste any YouTube Music track or playlist URL, and click **Download**.
-3. Put the SD card back in your 3DS — all downloaded tracks appear under **Local SD** in YTM-3DS and play completely offline.
-
-## Security & privacy
-
-- **LAN-only proxy with token auth:** Every `/stream/<videoId>` request requires your randomly generated `X-Proxy-Token` (compared in constant time).
-- **YouTube-only cookie filter:** Only `youtube.com` / `music.youtube.com` auth cookies (`SAPISID`, `__Secure-3PAPISID`, `SID`, etc.) are extracted and sent — cookies from other websites are never read or transmitted.
-- **No telemetry:** The app only talks to YouTube (via `yt-dlp`) and your 3DS on your local network.
-
-## Running tests
-
-```bash
-python -m unittest discover -s tests -v
+```
+Cargo.toml
+src/
+  main.rs       entry point
+  app.rs        egui shell (3 tabs, worker threads + mpsc)
+  proxy.rs      stream proxy server + extractor + cache
+  connect3ds.rs 3DS login POST (ureq)
+  cookies.rs    Netscape cookies.txt + browser extraction, 64 KB cap
+  downloader.rs yt-dlp downloads + FAT filename sanitizer
+  player.rs     rodio preview player + local file listing
+  config.rs     persisted settings + CSPRNG proxy token
+  network.rs    LAN IPv4 detection (UDP connect trick), IPv4 validation
+  theme.rs      Phase 2 seam: palettes, fonts/spacing, asset paths
+assets/         icons + background artwork (kept from the Python skeleton)
 ```
 
 ## License
