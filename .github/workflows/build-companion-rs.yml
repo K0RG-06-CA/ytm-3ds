@@ -1,0 +1,75 @@
+name: Build YTM-3DS Companion (Rust)
+
+on:
+  push:
+    branches: [companion-rs]
+    tags: ["companion-v*"]
+  pull_request:
+    branches: [companion-rs]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio & TLS dev libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config libssl-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test
+
+  build-windows:
+    name: Build Windows executable
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Prepare standalone Windows executable
+        run: |
+          Copy-Item "target/release/ytm-3ds-companion.exe" "YTM-3DS-Companion-windows.exe"
+          Get-Item "YTM-3DS-Companion-windows.exe" | Format-List Name, Length
+        shell: pwsh
+
+      - name: Upload Windows executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YTM-3DS-Companion-windows
+          path: YTM-3DS-Companion-windows.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on companion-v* tag
+        if: startsWith(github.ref, 'refs/tags/companion-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: YTM-3DS Companion ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            YTM-3DS-Companion-windows.exe

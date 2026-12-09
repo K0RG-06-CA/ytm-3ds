@@ -1,45 +1,37 @@
-# YTM-3DS Companion (Rust, Phase 1 skeleton)
+# YTM-3DS Companion (Rust)
 
-Native Rust desktop companion for **[YTM-3DS](https://github.com/K0RG-06-CA/ytm-3ds)** (Nintendo 3DS / 2DS), matching the YTM-3DS v1.1.0 wire contracts on `main`.
+Native Rust desktop companion app for **[YTM-3DS](https://github.com/K0RG-06-CA/ytm-3ds)** (Nintendo 3DS / 2DS).
 
-Phase 1 is a working skeleton with clean module seams. The Win Vista (Frutiger Aero) visual styling and the GitHub Actions Windows `.exe` CI workflow land in Phase 2 — all colors, fonts, spacing, and asset paths stay isolated in `src/theme.rs` until then.
+Styled with the **Win Vista (Frutiger Aero)** Aurora glass look matching YTM-3DS, with a one-click live toggle to **Metro**. All artwork and icons are embedded directly into the single executable.
 
-## Tabs
+## What it does
 
-1. **Stream Proxy** — Local LAN audio proxy (`GET /health`, `GET /stream/<videoId>`, default port 8787) backed by `yt-dlp`, with `X-Proxy-Token` auth (constant-time compare), an on-disk cache, magic-byte audio validation (WebM/Ogg/MP3/WAV only, 64 MB cap), and `yt-dlp --version` / `-U` helpers.
-2. **Connect 3DS** — `POST http://<3DS-IP>:8080/login` with the 6-digit PIN, proxy URL/token, and allowlisted YouTube auth cookies (from `cookies.txt` or `yt-dlp --cookies-from-browser`).
-3. **SD Sync & Player** — Downloads tracks/playlists as `.webm` (Opus) or `.mp3` via `yt-dlp` into a chosen folder (e.g. `sdmc:/music/` on the SD card), FAT-sanitized filenames (max 80 chars, extension preserved), plus a `rodio` preview player (Play / Pause / Stop / Volume).
+1. **Stream Proxy** — Runs a local LAN audio proxy (`GET /health`, `GET /stream/<videoId>`) backed by `yt-dlp` so your 3DS can stream YouTube Music over Wi-Fi without PO-token / `signatureCipher` / SABR failures. Includes constant-time `X-Proxy-Token` auth, on-disk caching, magic-byte validation, live request log, and one-click `yt-dlp -U` updates.
+2. **Connect 3DS** — Sends your proxy URL, proxy token, and YouTube-only auth cookies straight to the 3DS Wi-Fi Sign-In screen (`POST http://<3DS-IP>:8080/login`) using the 6-digit PIN shown on your console.
+3. **SD Sync & Player** — Downloads individual tracks or full YouTube Music playlists as 3DS-compatible `.webm` (Opus) or `.mp3` files straight into `sdmc:/music/` on your SD card, with a built-in `rodio` PC preview player.
 
-## Requirements
+## Quick start
 
-- Rust (edition 2021): `cargo build`
-- `yt-dlp` on PATH for proxy extraction, downloads, and browser cookies: `winget install yt-dlp.yt-dlp`
+### Option A: Windows standalone `.exe` (easiest)
 
-## Run & test
+1. Download **`YTM-3DS-Companion-windows.exe`** from the [GitHub Actions artifacts](https://github.com/K0RG-06-CA/ytm-3ds/actions/workflows/build-companion-rs.yml) or [Releases](https://github.com/K0RG-06-CA/ytm-3ds/releases).
+2. Double-click to launch — single native binary, no Python or external assets folder required.
+3. For **Stream Proxy** and **SD Sync** downloads, install `yt-dlp` on your PATH (e.g. `winget install yt-dlp.yt-dlp`).
+
+### Option B: Build from source
 
 ```bash
-cargo run
+git clone -b companion-rs https://github.com/K0RG-06-CA/ytm-3ds.git ytm3ds-companion-rs
+cd ytm3ds-companion-rs
+cargo run --release
+```
+
+On Linux, install ALSA & OpenSSL dev headers first: `sudo apt-get install libasound2-dev pkg-config libssl-dev`.
+
+## Running tests
+
+```bash
 cargo test
-```
-
-Config persists in the OS user config dir as `config.json` (never the repo root or `System32`).
-
-## Layout
-
-```
-Cargo.toml
-src/
-  main.rs       entry point
-  app.rs        egui shell (3 tabs, worker threads + mpsc)
-  proxy.rs      stream proxy server + extractor + cache
-  connect3ds.rs 3DS login POST (ureq)
-  cookies.rs    Netscape cookies.txt + browser extraction, 64 KB cap
-  downloader.rs yt-dlp downloads + FAT filename sanitizer
-  player.rs     rodio preview player + local file listing
-  config.rs     persisted settings + CSPRNG proxy token
-  network.rs    LAN IPv4 detection (UDP connect trick), IPv4 validation
-  theme.rs      Phase 2 seam: palettes, fonts/spacing, asset paths
-assets/         icons + background artwork (kept from the Python skeleton)
 ```
 
 ## License

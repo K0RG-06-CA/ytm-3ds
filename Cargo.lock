@@ -4749,6 +4749,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "image",
  "rand",
  "rodio",
  "serde",
