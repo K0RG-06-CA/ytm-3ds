@@ -6,3 +6,5 @@ romfs/gfx/*.t3x
 *.d
 *.3dsx
 *.smdh
+assets_src/*.png
+assets_src/svg/*.png

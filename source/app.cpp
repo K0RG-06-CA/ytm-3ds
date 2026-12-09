@@ -470,14 +470,18 @@ void App::switchTab(PivotTab tab) {
 void App::activateSelectedItem() {
     if (m_activeTab == PivotTab::Settings) {
         switch (m_selectedIndex) {
-            case 0: reloadAccount(); return;
-            case 1: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
-            case 2: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
-            case 3: m_settings.offlineOnly = !m_settings.offlineOnly; break;
-            case 4: m_settings.shuffle = !m_settings.shuffle; break;
-            case 5: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
-            case 6: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
-            case 7: {
+            case 0:
+                m_settings.uiTheme = (m_settings.uiTheme == UiTheme::FrutigerAero)
+                    ? UiTheme::Metro : UiTheme::FrutigerAero;
+                break;
+            case 1: reloadAccount(); return;
+            case 2: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
+            case 3: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
+            case 4: m_settings.offlineOnly = !m_settings.offlineOnly; break;
+            case 5: m_settings.shuffle = !m_settings.shuffle; break;
+            case 6: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
+            case 7: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
+            case 8: {
                 int n = SdLibrary::clearCache();
                 refreshCacheSizeLabel();
                 m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
@@ -886,7 +890,7 @@ const std::vector<Track>* App::currentList() const {
 }
 
 int App::currentListCount() const {
-    if (m_activeTab == PivotTab::Settings) return 8;
+    if (m_activeTab == PivotTab::Settings) return 9;
     if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
         return YtmAuth::isSignedIn() ? static_cast<int>(m_playlists.size()) : 0;
     }

@@ -1,0 +1,8 @@
+--atlas -f rgba8888 -z auto
+aero/bg_top.png
+aero/bg_bot.png
+aero/btn_prev.png
+aero/btn_play.png
+aero/btn_pause.png
+aero/btn_next.png
+aero/btn_sleep.png

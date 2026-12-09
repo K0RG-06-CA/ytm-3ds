@@ -60,12 +60,18 @@ enum class RepeatMode : int {
     One
 };
 
+enum class UiTheme : int {
+    FrutigerAero = 0,
+    Metro        = 1
+};
+
 struct AppSettings {
     bool pocketModeEnabled   = true;  // Keep playing + LCD off when lid closes
     bool pocketShoulderSkip  = true;  // Allow L/R track skip while lid is closed
     bool offlineOnly         = false; // Skip network calls to maximize battery
     bool shuffle             = false;
     RepeatMode repeat        = RepeatMode::All;
+    UiTheme uiTheme          = UiTheme::FrutigerAero;
     int accentIndex          = 0;     // 0=YTM Red, 1=WP Cyan, 2=Lime, 3=Amber, 4=Magenta, 5=Violet
 };
 
