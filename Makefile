@@ -21,7 +21,7 @@ GRAPHICS        := gfx
 ROMFS           := romfs
 
 APP_TITLE       := YTM-3DS
-APP_DESCRIPTION := YouTube Music & Pocket MP3 Player (Frutiger Aero)
+APP_DESCRIPTION := YouTube Music & Pocket MP3 Player (Win Vista)
 APP_AUTHOR      := ytm-3ds
 APP_ICON        := $(TOPDIR)/gfx/icon.png
 

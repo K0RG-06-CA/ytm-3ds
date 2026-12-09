@@ -5,7 +5,7 @@
 
 namespace ytm {
 
-// Frutiger Aero (Windows 7 / Vista 2010 + Windows Mobile 6 2007 QVGA) & Metro (WP7 2010)
+// Win Vista (Windows glass + Windows Mobile 6 QVGA) & Metro (WP7 2010)
 // design tokens tailored for Nintendo New 2DS XL / 3DS LCDs (400x240 top, 320x240 bottom)
 // using the native Nintendo 3DS System Font (Rodin) and hardware glyphs.
 namespace theme {
@@ -23,15 +23,15 @@ constexpr u32 COLOR_TEXT_SECOND  = C2D_Color32(0xB8, 0xB8, 0xB8, 0xFF);
 constexpr u32 COLOR_TEXT_MUTED   = C2D_Color32(0x6E, 0x6E, 0x6E, 0xFF);
 constexpr u32 COLOR_TEXT_DIM     = C2D_Color32(0x4A, 0x4A, 0x4A, 0xFF);
 
-// Frutiger Aero (Windows 7) Typography & Accent tokens
+// Win Vista Typography & Accent tokens
 constexpr u32 AERO_TEXT_PRIMARY  = C2D_Color32(0x13, 0x28, 0x3F, 0xFF); // Dark slate on frosted white
 constexpr u32 AERO_TEXT_SECOND   = C2D_Color32(0x1C, 0x47, 0x70, 0xFF); // Deep azure-slate
 constexpr u32 AERO_TEXT_MUTED    = C2D_Color32(0x49, 0x65, 0x80, 0xFF); // Steel-blue metadata
-constexpr u32 AERO_TEXT_GLASS    = C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF); // Crisp white over Aero glass
+constexpr u32 AERO_TEXT_GLASS    = C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF); // Crisp white over glass chrome
 constexpr u32 AERO_TEXT_SHADOW   = C2D_Color32(0x03, 0x18, 0x2C, 0xD8); // Glass drop shadow
 constexpr u32 AERO_ACCENT_BLUE   = C2D_Color32(0x0A, 0x4A, 0x85, 0xFF); // Active playing track
-constexpr u32 AERO_ACCENT_GREEN  = C2D_Color32(0x0B, 0x8A, 0x28, 0xFF); // Win7 emerald ON state
-constexpr u32 AERO_ROW_DIVIDER   = C2D_Color32(0x7D, 0xA2, 0xCE, 0x40); // Subtle Explorer row hairline
+constexpr u32 AERO_ACCENT_GREEN  = C2D_Color32(0x0B, 0x8A, 0x28, 0xFF); // Green ON state
+constexpr u32 AERO_ROW_DIVIDER   = C2D_Color32(0x7D, 0xA2, 0xCE, 0x40); // Subtle row hairline
 
 // Metro accent presets (default: YouTube Music Red)
 constexpr u32 ACCENT_YTM_RED     = C2D_Color32(0xFF, 0x00, 0x33, 0xFF);
@@ -66,7 +66,7 @@ constexpr float BOT_APPBAR_H     = 44.0f;
 constexpr float ROW_HEIGHT       = 38.0f;
 constexpr int   VISIBLE_ROWS     = 4;
 
-// Frutiger Aero QVGA layout metrics (Windows Mobile 6 2007 touch targets)
+// Win Vista QVGA layout metrics (Windows Mobile 6 2007 touch targets)
 constexpr float AERO_TAB_H       = 30.0f; // 6 glossy Aero tabs (51x24 px > 21px stylus target)
 constexpr float AERO_LIST_TOP    = 38.0f; // Top of dual-line rows inside frosted pane
 constexpr float AERO_LIST_SUB_Y  = 68.0f; // Top of rows below Search box or Playlist back bar

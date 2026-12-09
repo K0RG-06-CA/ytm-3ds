@@ -387,7 +387,7 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
 void App::handleTouch(const touchPosition& touch) {
     float tx = static_cast<float>(touch.px);
     float ty = static_cast<float>(touch.py);
-    bool aero = (m_settings.uiTheme == UiTheme::FrutigerAero);
+    bool aero = (m_settings.uiTheme == UiTheme::WinVista);
 
     // 1. Top Tab Bar (Direct 6-tab Aero bar or Sliding Metro Pivot Header)
     float tabBarH = aero ? theme::AERO_TAB_H : theme::BOT_PIVOT_H;
@@ -482,8 +482,8 @@ void App::activateSelectedItem() {
     if (m_activeTab == PivotTab::Settings) {
         switch (m_selectedIndex) {
             case 0:
-                m_settings.uiTheme = (m_settings.uiTheme == UiTheme::FrutigerAero)
-                    ? UiTheme::Metro : UiTheme::FrutigerAero;
+                m_settings.uiTheme = (m_settings.uiTheme == UiTheme::WinVista)
+                    ? UiTheme::Metro : UiTheme::WinVista;
                 break;
             case 1: {
                 int cnt = static_cast<int>(AeroWallpaper::Count);

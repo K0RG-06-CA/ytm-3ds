@@ -83,7 +83,7 @@ const char* Renderer::wallpaperNameFor(AeroWallpaper wp) {
         case AeroWallpaper::AsadalWater: return "ASADAL WATER";
         case AeroWallpaper::AsadalEco:   return "ASADAL ECO";
         case AeroWallpaper::Aurora:
-        default:                         return "AERO AURORA";
+        default:                         return "VISTA AURORA";
     }
 }
 
@@ -334,7 +334,7 @@ void Renderer::render(const RenderState& state) {
     // Top Screen (400 x 240)
     C2D_TargetClear(m_topTarget, COLOR_BG);
     C2D_SceneBegin(m_topTarget);
-    if (state.settings.uiTheme == UiTheme::FrutigerAero) {
+    if (state.settings.uiTheme == UiTheme::WinVista) {
         renderTopScreenAero(state);
     } else {
         renderTopScreen(state, accent);
@@ -343,7 +343,7 @@ void Renderer::render(const RenderState& state) {
     // Bottom Screen (320 x 240)
     C2D_TargetClear(m_botTarget, COLOR_BG);
     C2D_SceneBegin(m_botTarget);
-    if (state.settings.uiTheme == UiTheme::FrutigerAero) {
+    if (state.settings.uiTheme == UiTheme::WinVista) {
         renderBottomScreenAero(state);
     } else {
         renderBottomScreen(state, accent);
@@ -353,10 +353,10 @@ void Renderer::render(const RenderState& state) {
 }
 
 // ============================================================================
-// FRUTIGER AERO (Windows 7/Vista 2010 + Windows Mobile 6 2007 QVGA)
+// WIN VISTA THEME (Windows Glass + Windows Mobile 6 QVGA)
 // ============================================================================
 void Renderer::renderTopScreenAero(const RenderState& state) {
-    // 0. Selected Frutiger Aero Wallpaper Backdrop (POV-Ray Aurora or CC BY 4.0 Asadal)
+    // 0. Selected Win Vista Wallpaper Backdrop (POV-Ray Aurora or CC BY 4.0 Asadal)
     size_t bgIdx = aero_bg_bg_top_idx;
     if (state.settings.wallpaper == AeroWallpaper::AsadalWater) bgIdx = aero_bg_bg_asadal_water_top_idx;
     else if (state.settings.wallpaper == AeroWallpaper::AsadalEco) bgIdx = aero_bg_bg_asadal_eco_top_idx;
@@ -555,13 +555,13 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
 }
 
 void Renderer::renderBottomScreenAero(const RenderState& state) {
-    // 0. Selected Frutiger Aero Bottom Backdrop (320x240)
+    // 0. Selected Win Vista Bottom Backdrop (320x240)
     size_t bgIdx = aero_bg_bg_bot_idx;
     if (state.settings.wallpaper == AeroWallpaper::AsadalWater) bgIdx = aero_bg_bg_asadal_water_bot_idx;
     else if (state.settings.wallpaper == AeroWallpaper::AsadalEco) bgIdx = aero_bg_bg_asadal_eco_bot_idx;
     drawAeroBgSprite(bgIdx, 0.0f, 0.0f, 0.10f, BOT_WIDTH, BOT_HEIGHT);
 
-    // 1. Glossy Aero Glass Tab Bar (320x30) — All 6 direct touch tabs (WM6 2007 ergonomics)
+    // 1. Glossy Tab Bar (320x30) — All 6 direct touch tabs (WM6 2007 ergonomics)
     drawAeroSprite(aero_bot_tab_bar_idx, 0.0f, 0.0f, 0.20f, BOT_WIDTH, AERO_TAB_H);
     static constexpr const char* kAeroTabs[6] = {"Queue", "Home", "Library", "SD Card", "Search", "Settings"};
     int activeIdx = static_cast<int>(state.activeTab);
@@ -573,7 +573,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         drawTextGlassCentered(tx + 25.5f, 9.5f, FONT_MICRO, kAeroTabs[i]);
     }
 
-    // 2. Bright Frosted-White Aero Content Pane (314x164 with Aero drop shadow)
+    // 2. Frosted-White Content Pane (314x164 with drop shadow)
     drawAeroSprite(aero_bot_list_pane_shadow_idx, 3.0f, 32.0f, 0.20f, 314.0f, 164.0f);
 
     int safeScroll = std::max(0, state.scrollOffset);
@@ -601,8 +601,8 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         const char* repeatStr = (state.settings.repeat == RepeatMode::Off) ? "OFF"
                               : (state.settings.repeat == RepeatMode::All) ? "ALL" : "ONE";
         SettingRow rows[10] = {
-            {"UI Theme", "Switch Aero 2007 / WP7 Metro", "AERO 2007", false, true},
-            {"Aero Wallpaper", "POV-Ray Aurora / Asadal CC BY", wallpaperNameFor(state.settings.wallpaper), false, true},
+            {"UI Theme", "Switch Win Vista / WP7 Metro", "WIN VISTA", false, true},
+            {"Win Vista Wallpaper", "POV-Ray Aurora / Asadal CC BY", wallpaperNameFor(state.settings.wallpaper), false, true},
             {"Google Account", "sdmc:/3ds/ytm-3ds/cookies.txt", state.signedIn ? "SIGNED IN" : "RELOAD", false, state.signedIn},
             {"Pocket Mode", "Keep audio playing with lid closed", state.settings.pocketModeEnabled ? "ON" : "OFF", true, state.settings.pocketModeEnabled},
             {"Pocket L/R Skip", "Use shoulder triggers in pocket", state.settings.pocketShoulderSkip ? "ON" : "OFF", true, state.settings.pocketShoulderSkip},
@@ -919,7 +919,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
                               : (state.settings.repeat == RepeatMode::All) ? "ALL" : "ONE";
         SettingRow rows[10] = {
             {"UI Theme", "WP7 METRO", true},
-            {"Aero Wallpaper", wallpaperNameFor(state.settings.wallpaper), true},
+            {"Win Vista Wallpaper", wallpaperNameFor(state.settings.wallpaper), true},
             {"Google Account (cookies.txt)", state.signedIn ? "SIGNED IN" : "RELOAD", state.signedIn},
             {"Pocket Mode (Lid-Closed Play)", state.settings.pocketModeEnabled ? "ON" : "OFF", state.settings.pocketModeEnabled},
             {"Pocket L/R Track Skip", state.settings.pocketShoulderSkip ? "ON" : "OFF", state.settings.pocketShoulderSkip},

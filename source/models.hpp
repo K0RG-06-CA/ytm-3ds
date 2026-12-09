@@ -61,8 +61,8 @@ enum class RepeatMode : int {
 };
 
 enum class UiTheme : int {
-    FrutigerAero = 0,
-    Metro        = 1
+    WinVista = 0,
+    Metro = 1
 };
 
 enum class AeroWallpaper : int {
@@ -78,7 +78,7 @@ struct AppSettings {
     bool offlineOnly         = false; // Skip network calls to maximize battery
     bool shuffle             = false;
     RepeatMode repeat        = RepeatMode::All;
-    UiTheme uiTheme          = UiTheme::FrutigerAero;
+    UiTheme uiTheme          = UiTheme::WinVista;
     AeroWallpaper wallpaper  = AeroWallpaper::Aurora;
     int accentIndex          = 0;     // 0=YTM Red, 1=WP Cyan, 2=Lime, 3=Amber, 4=Magenta, 5=Violet
 };
