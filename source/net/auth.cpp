@@ -17,6 +17,7 @@ namespace ytm {
 std::string YtmAuth::s_cookieHeader;
 std::string YtmAuth::s_sapisid;
 bool YtmAuth::s_signedIn = false;
+int YtmAuth::s_authUser = 0;
 
 namespace {
 
@@ -277,17 +278,66 @@ bool YtmAuth::loadFromSd() {
     return commitCookies(&cookies);
 }
 
+namespace {
+
+bool isYouTubeAuthCookie(const std::string& name) {
+    static constexpr const char* kAllowed[] = {
+        "SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID",
+        "SID", "__Secure-3PSID", "__Secure-1PSID",
+        "HSID", "SSID", "APISID",
+        "LOGIN_INFO", "SIDCC", "__Secure-1PSIDCC", "__Secure-3PSIDCC",
+        "SOCS", "CONSENT", "YSC", "VISITOR_INFO1_LIVE", "VISITOR_PRIVACY_METADATA",
+        "PREF", "__Secure-1PSIDTS", "__Secure-3PSIDTS"
+    };
+    for (const char* a : kAllowed) {
+        if (name == a) return true;
+    }
+    return false;
+}
+
+void secureDeleteFile(const char* path) {
+    struct stat st {};
+    if (stat(path, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        FILE* fp = fopen(path, "r+b");
+        if (fp) {
+            char zeros[512]{};
+            size_t rem = static_cast<size_t>(st.st_size);
+            while (rem > 0) {
+                size_t chunk = (rem > sizeof(zeros)) ? sizeof(zeros) : rem;
+                if (fwrite(zeros, 1, chunk, fp) != chunk) break;
+                rem -= chunk;
+            }
+            fflush(fp);
+            fclose(fp);
+        }
+    }
+    remove(path);
+}
+
+} // namespace
+
 bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError) {
     if (rawInput.empty() || rawInput.size() > kMaxCookieFileBytes) {
         if (outError) *outError = "Cookie input is empty or too large (max 64 KB)";
         return false;
     }
 
-    std::map<std::string, std::string> cookies;
-    if (!parseTextToCookies(rawInput, cookies)) {
+    std::map<std::string, std::string> rawCookies;
+    if (!parseTextToCookies(rawInput, rawCookies)) {
         if (outError) *outError = "No valid cookies found. Paste a Cookie header, Copy as cURL, or cookies.txt.";
         return false;
     }
+
+    // Q6: Persist only YouTube auth cookies; drop unrelated site/tracking cookies
+    std::map<std::string, std::string> cookies;
+    for (auto& kv : rawCookies) {
+        if (isYouTubeAuthCookie(kv.first)) {
+            cookies[kv.first] = std::move(kv.second);
+        } else {
+            zeroizeString(kv.second);
+        }
+    }
+    rawCookies.clear();
 
     auto it = cookies.find("SAPISID");
     if (it == cookies.end()) it = cookies.find("__Secure-3PAPISID");
@@ -320,14 +370,14 @@ bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError)
     zeroizeString(normalized);
 
     if (wrote == 0) {
-        remove(tmpPath.c_str());
+        secureDeleteFile(tmpPath.c_str());
         for (auto& kv : cookies) zeroizeString(kv.second);
         if (outError) *outError = "Failed writing cookies.txt to SD card";
         return false;
     }
-    remove(kCookiePath);
+    secureDeleteFile(kCookiePath);
     if (rename(tmpPath.c_str(), kCookiePath) != 0) {
-        remove(tmpPath.c_str());
+        secureDeleteFile(tmpPath.c_str());
         for (auto& kv : cookies) zeroizeString(kv.second);
         if (outError) *outError = "Failed saving cookies.txt to SD card";
         return false;
@@ -339,7 +389,9 @@ bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError)
 
 void YtmAuth::signOut() {
     clear();
-    remove(kCookiePath);
+    secureDeleteFile(kCookiePath);
+    std::string tmpPath = std::string(kCookiePath) + ".tmp";
+    secureDeleteFile(tmpPath.c_str());
 }
 
 bool YtmAuth::isSignedIn() {
@@ -352,6 +404,21 @@ bool YtmAuth::isSignedIn() {
 
 std::string YtmAuth::statusSummary() {
     return isSignedIn() ? "Signed In (SD cookies.txt)" : "Guest (no cookies.txt)";
+}
+
+void YtmAuth::setAuthUser(int index) {
+    ensureLock();
+    LightLock_Lock(&g_authLock);
+    s_authUser = ((index % 4) + 4) % 4;
+    LightLock_Unlock(&g_authLock);
+}
+
+int YtmAuth::authUser() {
+    ensureLock();
+    LightLock_Lock(&g_authLock);
+    int res = s_authUser;
+    LightLock_Unlock(&g_authLock);
+    return res;
 }
 
 std::string YtmAuth::computeSapisidHash(const std::string& sapisid, long long timestamp) {
@@ -381,6 +448,7 @@ std::vector<std::string> YtmAuth::buildAuthHeaders() {
     }
     std::string sapisid = s_sapisid;
     std::string cookie = s_cookieHeader;
+    int authUserIdx = s_authUser;
     LightLock_Unlock(&g_authLock);
 
     time_t rawNow = time(nullptr);
@@ -402,7 +470,7 @@ std::vector<std::string> YtmAuth::buildAuthHeaders() {
         "Cookie: " + cookie,
         "Authorization: SAPISIDHASH " + hash,
         std::string("X-Origin: ") + kOrigin,
-        "X-Goog-AuthUser: 0"
+        "X-Goog-AuthUser: " + std::to_string(authUserIdx)
     };
     zeroizeString(cookie);
     return out;

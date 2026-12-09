@@ -35,7 +35,7 @@ AccessControlInfo:
   Priority                : 16
   MaxCpu                  : 0x9E
 
-  DisableDebug            : false
+  DisableDebug            : true
   EnableForceDebug        : false
   CanWriteSharedPage      : true
   CanUsePrivilegedPriority: false

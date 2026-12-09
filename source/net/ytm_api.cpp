@@ -3,6 +3,7 @@
 #include "net/http.hpp"
 #include "storage/sd_library.hpp"
 
+#include <3ds.h>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +24,18 @@ constexpr int    kMaxJsonDepth    = 32;
 constexpr size_t kMaxJsonNodes    = 80000;
 constexpr size_t kMaxLyricsBytes  = 64 * 1024;
 
+LightLock g_proxyLock{};
+bool g_proxyLockInit = false;
+std::string g_proxyUrl;
+std::string g_proxyToken;
+
+void ensureProxyLock() {
+    if (!g_proxyLockInit) {
+        LightLock_Init(&g_proxyLock);
+        g_proxyLockInit = true;
+    }
+}
+
 bool isValidVideoId(const std::string& id) {
     if (id.empty() || id.size() > 16) return false;
     for (unsigned char c : id) {
@@ -31,15 +44,56 @@ bool isValidVideoId(const std::string& id) {
     return true;
 }
 
-std::string extractHttpsHost(const std::string& url) {
-    if (url.rfind("https://", 0) != 0) return {};
-    size_t start = 8;
-    size_t end = url.find_first_of(":/?#", start);
-    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+// Q7: Strictly extract authority host and reject '@', '\\', '%' userinfo/parser-differential tricks
+std::string extractAuthorityHost(const std::string& url, size_t schemeLen) {
+    size_t authEnd = url.find_first_of("/?#", schemeLen);
+    std::string authority = (authEnd == std::string::npos)
+        ? url.substr(schemeLen)
+        : url.substr(schemeLen, authEnd - schemeLen);
+    if (authority.empty()) return {};
+    for (char c : authority) {
+        if (c == '@' || c == '\\' || c == '%' || static_cast<unsigned char>(c) <= 0x20) {
+            return {};
+        }
+    }
+    size_t colon = authority.find(':');
+    std::string host = (colon == std::string::npos) ? authority : authority.substr(0, colon);
     for (char& c : host) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
     }
     return host;
+}
+
+std::string extractHttpsHost(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return {};
+    return extractAuthorityHost(url, 8);
+}
+
+bool isPrivateIpv4(const std::string& host) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    char extra = 0;
+    if (sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a == 10) return true;
+    if (a == 192 && b == 168) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    return false;
+}
+
+bool isValidProxyUrl(const std::string& url, bool& outIsPlainHttp) {
+    outIsPlainHttp = false;
+    if (url.empty() || url.size() > 256) return false;
+    if (url.rfind("https://", 0) == 0) {
+        return !extractAuthorityHost(url, 8).empty();
+    }
+    if (url.rfind("http://", 0) == 0) {
+        std::string host = extractAuthorityHost(url, 7);
+        if (isPrivateIpv4(host)) {
+            outIsPlainHttp = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool hostMatchesSuffix(const std::string& host, const char* suffix) {
@@ -130,6 +184,12 @@ double parseDurationText(const std::string& text) {
 
 std::string extractRunsText(json_t* obj) {
     if (!obj) return {};
+    json_t* simple = json_object_get(obj, "simpleText");
+    if (json_is_string(simple)) {
+        std::string s = json_string_value(simple);
+        if (s.size() > 256) s.resize(256);
+        return s;
+    }
     json_t* runs = json_object_get(obj, "runs");
     if (!json_is_array(runs)) return {};
     std::string out;
@@ -280,6 +340,28 @@ void appendPlaylistUnique(std::vector<Playlist>& out, Playlist&& pl) {
     out.push_back(std::move(pl));
 }
 
+std::string extractBrowseIdFromRuns(json_t* textObj) {
+    if (!json_is_object(textObj)) return {};
+    json_t* runs = json_object_get(textObj, "runs");
+    if (!json_is_array(runs)) return {};
+    size_t idx = 0;
+    json_t* item = nullptr;
+    json_array_foreach(runs, idx, item) {
+        json_t* nav = json_object_get(item, "navigationEndpoint");
+        json_t* be = nav ? json_object_get(nav, "browseEndpoint") : nullptr;
+        json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
+        if (json_is_string(bid)) {
+            return json_string_value(bid);
+        }
+    }
+    return {};
+}
+
+bool isPlaylistBrowseId(const std::string& id) {
+    return id.rfind("VL", 0) == 0 || id.rfind("PL", 0) == 0 ||
+           id.rfind("MPREb_", 0) == 0 || id.rfind("OLAK5uy_", 0) == 0;
+}
+
 void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
                       int depth, size_t& visited) {
     if (!node || out.size() >= maxItems || depth > kMaxJsonDepth || visited >= kMaxJsonNodes) {
@@ -290,46 +372,66 @@ void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
     if (json_is_object(node)) {
         json_t* card = json_object_get(node, "musicTwoRowItemRenderer");
         if (json_is_object(card)) {
+            std::string browseId;
             json_t* nav = json_object_get(card, "navigationEndpoint");
             json_t* be = nav ? json_object_get(nav, "browseEndpoint") : nullptr;
             json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
             if (json_is_string(bid)) {
+                browseId = json_string_value(bid);
+            } else {
+                browseId = extractBrowseIdFromRuns(json_object_get(card, "title"));
+            }
+            if (isPlaylistBrowseId(browseId)) {
                 Playlist pl;
-                pl.browseId = json_string_value(bid);
+                pl.browseId = std::move(browseId);
                 pl.title = extractRunsText(json_object_get(card, "title"));
                 pl.subtitle = extractRunsText(json_object_get(card, "subtitle"));
                 appendPlaylistUnique(out, std::move(pl));
+                return;
             }
-            return;
+            // Do not prune subtree if no playlist browseId was found on this card
         }
 
         json_t* row = json_object_get(node, "musicResponsiveListItemRenderer");
         if (json_is_object(row)) {
+            std::string browseId;
             json_t* nav = json_object_get(row, "navigationEndpoint");
             json_t* be = nav ? json_object_get(nav, "browseEndpoint") : nullptr;
             json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
             if (json_is_string(bid)) {
-                std::string browseId = json_string_value(bid);
-                if (browseId.rfind("VL", 0) == 0 || browseId.rfind("PL", 0) == 0 ||
-                    browseId.rfind("MPREb_", 0) == 0) {
-                    Playlist pl;
-                    pl.browseId = std::move(browseId);
-                    json_t* cols = json_object_get(row, "flexColumns");
-                    if (json_is_array(cols)) {
-                        size_t n = json_array_size(cols);
-                        if (n > 0) {
-                            json_t* c0 = json_object_get(json_array_get(cols, 0), "musicResponsiveListItemFlexColumnRenderer");
-                            if (c0) pl.title = extractRunsText(json_object_get(c0, "text"));
-                        }
-                        if (n > 1) {
-                            json_t* c1 = json_object_get(json_array_get(cols, 1), "musicResponsiveListItemFlexColumnRenderer");
-                            if (c1) pl.subtitle = extractRunsText(json_object_get(c1, "text"));
-                        }
+                browseId = json_string_value(bid);
+            }
+
+            std::string title, subtitle;
+            json_t* cols = json_object_get(row, "flexColumns");
+            if (json_is_array(cols)) {
+                size_t n = json_array_size(cols);
+                if (n > 0) {
+                    json_t* c0 = json_object_get(json_array_get(cols, 0), "musicResponsiveListItemFlexColumnRenderer");
+                    json_t* t0 = c0 ? json_object_get(c0, "text") : nullptr;
+                    if (t0) {
+                        title = extractRunsText(t0);
+                        if (browseId.empty()) browseId = extractBrowseIdFromRuns(t0);
                     }
-                    appendPlaylistUnique(out, std::move(pl));
+                }
+                if (n > 1) {
+                    json_t* c1 = json_object_get(json_array_get(cols, 1), "musicResponsiveListItemFlexColumnRenderer");
+                    json_t* t1 = c1 ? json_object_get(c1, "text") : nullptr;
+                    if (t1) {
+                        subtitle = extractRunsText(t1);
+                        if (browseId.empty()) browseId = extractBrowseIdFromRuns(t1);
+                    }
                 }
             }
-            return;
+            if (isPlaylistBrowseId(browseId) && !title.empty()) {
+                Playlist pl;
+                pl.browseId = std::move(browseId);
+                pl.title = std::move(title);
+                pl.subtitle = std::move(subtitle);
+                appendPlaylistUnique(out, std::move(pl));
+                return;
+            }
+            // Do not prune subtree if no playlist browseId was found on this row
         }
 
         const char* key = nullptr;
@@ -349,6 +451,26 @@ void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
 }
 
 } // namespace
+
+void YtmApi::setProxy(const std::string& url, const std::string& token) {
+    ensureProxyLock();
+    LightLock_Lock(&g_proxyLock);
+    g_proxyUrl = url;
+    while (!g_proxyUrl.empty() && g_proxyUrl.back() == '/') {
+        g_proxyUrl.pop_back();
+    }
+    g_proxyToken = token;
+    LightLock_Unlock(&g_proxyLock);
+}
+
+bool YtmApi::hasProxy() {
+    ensureProxyLock();
+    LightLock_Lock(&g_proxyLock);
+    bool dummy = false;
+    bool ok = isValidProxyUrl(g_proxyUrl, dummy);
+    LightLock_Unlock(&g_proxyLock);
+    return ok;
+}
 
 std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* outError) {
     std::vector<Track> results;
@@ -438,8 +560,10 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
         }
     }
 
-    if (results.size() <= 1 && !lastErr.empty() && outError) {
-        *outError = lastErr;
+    if (results.size() <= 1 && outError) {
+        *outError = !lastErr.empty()
+            ? lastErr
+            : "No user playlists found (try AuthUser in Settings)";
     }
     return results;
 }
@@ -565,7 +689,14 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
     if (!json_is_array(formats)) {
         json_t* ps = json_object_get(root, "playabilityStatus");
         json_t* st = ps ? json_object_get(ps, "status") : nullptr;
-        outError = json_is_string(st) ? json_string_value(st) : "no fmts";
+        json_t* reason = ps ? json_object_get(ps, "reason") : nullptr;
+        std::string msg = json_is_string(st) ? json_string_value(st) : "no fmts";
+        if (json_is_string(reason)) {
+            msg += " (";
+            msg += json_string_value(reason);
+            msg += ")";
+        }
+        outError = std::move(msg);
         json_decref(root);
         return false;
     }
@@ -597,16 +728,15 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
         } else if (m.find("mpeg") != std::string::npos || m.find("mp3") != std::string::npos) {
             fmt = AudioFormat::Mp3;
         }
+        if (fmt == AudioFormat::Unknown) continue;
 
-        if (fmt == AudioFormat::Opus || (bestFmt == AudioFormat::Unknown && fmt != AudioFormat::Unknown)) {
-            if (fmt == AudioFormat::Opus && bestFmt != AudioFormat::Opus) {
-                bestUrl = std::move(candidateUrl);
-                bestBitrate = bitrate;
-                bestFmt = fmt;
-            } else if (fmt == bestFmt && bitrate > bestBitrate) {
-                bestUrl = std::move(candidateUrl);
-                bestBitrate = bitrate;
-            }
+        // Q4: Fix dead MP3 selection — prefer Opus over MP3, and highest bitrate within same format
+        if (bestFmt == AudioFormat::Unknown ||
+            (fmt == AudioFormat::Opus && bestFmt != AudioFormat::Opus) ||
+            (fmt == bestFmt && bitrate > bestBitrate)) {
+            bestUrl = std::move(candidateUrl);
+            bestBitrate = bitrate;
+            bestFmt = fmt;
         }
     }
 
@@ -619,6 +749,39 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
     outUrl = std::move(bestUrl);
     outFormat = bestFmt;
     return true;
+}
+
+// Q4: Verify downloaded audio starts with valid WebM/Ogg/MP3/WAV magic bytes (reject HTML error pages)
+bool detectAudioMagic(const std::string& path, AudioFormat& outFmt) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    unsigned char hdr[4]{};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    if (n < 4) return false;
+
+    // WebM / Matroska EBML header (1A 45 DF A3)
+    if (hdr[0] == 0x1A && hdr[1] == 0x45 && hdr[2] == 0xDF && hdr[3] == 0xA3) {
+        outFmt = AudioFormat::Opus;
+        return true;
+    }
+    // Ogg Opus ("OggS")
+    if (hdr[0] == 'O' && hdr[1] == 'g' && hdr[2] == 'g' && hdr[3] == 'S') {
+        outFmt = AudioFormat::Opus;
+        return true;
+    }
+    // MP3 ("ID3" or MPEG frame sync 0xFF 0xE0)
+    if ((hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') ||
+        (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0)) {
+        outFmt = AudioFormat::Mp3;
+        return true;
+    }
+    // WAV ("RIFF")
+    if (hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F') {
+        outFmt = AudioFormat::Wav;
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -659,6 +822,49 @@ bool YtmApi::downloadTrack(Track& track,
         return false;
     }
 
+    std::string destDir = savePermanent ? SdLibrary::kMusicDir : SdLibrary::kCacheDir;
+    std::string filename = savePermanent
+        ? SdLibrary::sanitizeFilename(track.artist + " - " + track.title)
+        : SdLibrary::sanitizeFilename(track.id);
+
+    // Option A: If a self-hosted audio proxy is configured, download directly from <proxy>/stream/<videoId>
+    std::string proxyUrl;
+    std::string proxyToken;
+    ensureProxyLock();
+    LightLock_Lock(&g_proxyLock);
+    proxyUrl = g_proxyUrl;
+    proxyToken = g_proxyToken;
+    LightLock_Unlock(&g_proxyLock);
+
+    bool allowPlainHttp = false;
+    if (isValidProxyUrl(proxyUrl, allowPlainHttp)) {
+        std::string streamUrl = proxyUrl + "/stream/" + track.id;
+        std::string destPath = destDir + "/" + filename + ".webm";
+        std::vector<std::string> hdrs;
+        if (!proxyToken.empty()) {
+            hdrs.push_back("X-Proxy-Token: " + proxyToken);
+        }
+        std::string dlErr;
+        if (HttpClient::downloadToFile(streamUrl, destPath, HttpClient::kDefaultMaxDownloadBytes,
+                                       cancelFlag, onProgress, &dlErr, "YTM-3DS/1.1",
+                                       hdrs, allowPlainHttp)) {
+            AudioFormat detected = AudioFormat::Unknown;
+            if (detectAudioMagic(destPath, detected)) {
+                track.streamUrl = streamUrl;
+                track.format = detected;
+                track.localPath = destPath;
+                track.cached = true;
+                return true;
+            }
+            remove(destPath.c_str());
+            if (outError) *outError = "Proxy returned non-audio data";
+            return false;
+        }
+        if (outError) *outError = "Proxy: " + (dlErr.empty() ? "download failed" : dlErr);
+        return false;
+    }
+
+    // Fallback: direct InnerTube extraction (often gated by YouTube PO Tokens in 2026)
     std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
         if (cancelFlag && cancelFlag->load()) {
@@ -686,25 +892,29 @@ bool YtmApi::downloadTrack(Track& track,
         } else if (url.find("webm") != std::string::npos) {
             ext = ".webm";
         }
-        std::string destDir = savePermanent ? SdLibrary::kMusicDir : SdLibrary::kCacheDir;
-        std::string filename = savePermanent
-            ? SdLibrary::sanitizeFilename(track.artist + " - " + track.title)
-            : SdLibrary::sanitizeFilename(track.id);
         std::string destPath = destDir + "/" + filename + ext;
 
         std::string dlErr;
         if (HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
                                        cancelFlag, onProgress, &dlErr, profile.userAgent)) {
-            track.localPath = destPath;
-            track.cached = true;
-            return true;
+            AudioFormat detected = AudioFormat::Unknown;
+            if (detectAudioMagic(destPath, detected)) {
+                track.format = detected;
+                track.localPath = destPath;
+                track.cached = true;
+                return true;
+            }
+            remove(destPath.c_str());
+            dlErr = "bad audio";
         }
         if (!summary.empty()) summary += "/";
         summary += std::string(profile.tag) + ":" + (dlErr.empty() ? "DL err" : dlErr);
         if (cancelFlag && cancelFlag->load()) break;
     }
 
-    if (outError) *outError = summary.empty() ? "Stream download failed" : summary;
+    if (outError) {
+        *outError = summary.empty() ? "Set Proxy in Wi-Fi Portal" : (summary + " (set Proxy)");
+    }
     return false;
 }
 

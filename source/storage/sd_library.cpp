@@ -400,6 +400,18 @@ void SdLibrary::loadSettings(AppSettings& settings) {
         int cnt = static_cast<int>(AeroWallpaper::Count);
         settings.wallpaper = static_cast<AeroWallpaper>(((raw % cnt) + cnt) % cnt);
     }
+    if ((v = json_object_get(root, "authUser")) && json_is_integer(v)) {
+        json_int_t raw = json_integer_value(v);
+        settings.authUser = static_cast<int>(((raw % 4) + 4) % 4);
+    }
+    if ((v = json_object_get(root, "proxyUrl")) && json_is_string(v)) {
+        std::string s = json_string_value(v);
+        if (s.size() <= 256) settings.proxyUrl = std::move(s);
+    }
+    if ((v = json_object_get(root, "proxyToken")) && json_is_string(v)) {
+        std::string s = json_string_value(v);
+        if (s.size() <= 256) settings.proxyToken = std::move(s);
+    }
 
     json_decref(root);
 }
@@ -417,6 +429,9 @@ void SdLibrary::saveSettings(const AppSettings& settings) {
     json_object_set_new(root, "accentIndex", json_integer(settings.accentIndex));
     json_object_set_new(root, "uiTheme", json_integer(static_cast<int>(settings.uiTheme)));
     json_object_set_new(root, "wallpaper", json_integer(static_cast<int>(settings.wallpaper)));
+    json_object_set_new(root, "authUser", json_integer(settings.authUser));
+    json_object_set_new(root, "proxyUrl", json_string(settings.proxyUrl.c_str()));
+    json_object_set_new(root, "proxyToken", json_string(settings.proxyToken.c_str()));
 
     std::string tmpPath = std::string(kSettingsPath) + ".tmp";
     if (json_dump_file(root, tmpPath.c_str(), JSON_INDENT(2)) == 0) {

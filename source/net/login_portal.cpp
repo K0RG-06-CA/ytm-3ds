@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mbedtls/platform_util.h>
+#include <mbedtls/sha256.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -19,6 +21,59 @@ namespace ytm {
 namespace {
 
 constexpr size_t kMaxHttpReqBytes = 72 * 1024; // 72 KB cap (64 KB cookies + headers)
+constexpr int    kMaxPinAttempts  = 5;
+constexpr u64    kPortalTtlMs     = 180000ULL; // 3-minute auto-expiry
+
+void zeroizeStr(std::string& s) {
+    if (!s.empty()) {
+        mbedtls_platform_zeroize(&s[0], s.size());
+        s.clear();
+    }
+}
+
+bool constantTimeEq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size() || a.empty()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+std::string generatePin6() {
+    struct {
+        u64 wallMs;
+        u64 tick;
+        u32 keys;
+        u32 r1;
+        u32 r2;
+    } seed {
+        osGetTime(),
+        svcGetSystemTick(),
+        hidKeysHeld(),
+        static_cast<u32>(rand()),
+        static_cast<u32>(rand())
+    };
+    unsigned char hash[32]{};
+    mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(&seed), sizeof(seed), hash, 0);
+    uint32_t val = (static_cast<uint32_t>(hash[0]) << 24) |
+                   (static_cast<uint32_t>(hash[1]) << 16) |
+                   (static_cast<uint32_t>(hash[2]) << 8) |
+                   static_cast<uint32_t>(hash[3]);
+    mbedtls_platform_zeroize(hash, sizeof(hash));
+    uint32_t pin = val % 1000000u;
+    char buf[8]{};
+    snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(pin));
+    return std::string(buf);
+}
+
+std::string trimAscii(const std::string& s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    return s.substr(a, b - a);
+}
 
 std::string urlDecode(const std::string& in) {
     std::string out;
@@ -72,6 +127,7 @@ std::string htmlEscape(const std::string& s) {
             case '<':  out += "&lt;";   break;
             case '>':  out += "&gt;";   break;
             case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;";  break;
             default:   out.push_back(c); break;
         }
     }
@@ -102,7 +158,7 @@ bool sendAll(int fd, const char* data, size_t len) {
         ssize_t n = send(fd, data + sent, chunk, 0);
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                svcSleepThread(2 * 1000 * 1000); // 2 ms backoff
+                svcSleepThread(2 * 1000 * 1000);
                 continue;
             }
             return false;
@@ -140,11 +196,10 @@ void sendNoContent(int fd) {
     sendAll(fd, kResp, sizeof(kResp) - 1);
 }
 
-// Graceful TCP half-close + drain so 3DS soc:u sends FIN instead of RST on close().
 void gracefulClose(int fd) {
     shutdown(fd, SHUT_WR);
     char drain[256];
-    u64 deadline = osGetTime() + 500; // Wait up to 500 ms for peer FIN
+    u64 deadline = osGetTime() + 500;
     while (osGetTime() < deadline) {
         struct pollfd pfd {};
         pfd.fd = fd;
@@ -156,7 +211,7 @@ void gracefulClose(int fd) {
         }
         if (pr == 0) continue;
         ssize_t n = recv(fd, drain, sizeof(drain), 0);
-        if (n == 0) break; // Peer cleanly closed
+        if (n == 0) break;
         if (n < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
             break;
@@ -165,7 +220,9 @@ void gracefulClose(int fd) {
     close(fd);
 }
 
-std::string buildLoginPage(const std::string& errorMsg) {
+std::string buildLoginPage(const std::string& errorMsg,
+                           const std::string& proxyUrl,
+                           const std::string& proxyToken) {
     std::string errHtml;
     if (!errorMsg.empty()) {
         errHtml = "<div class='err'>" + htmlEscape(errorMsg) + "</div>";
@@ -173,39 +230,40 @@ std::string buildLoginPage(const std::string& errorMsg) {
     return std::string(
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>YTM-3DS Sign In</title>"
+        "<title>YTM-3DS Setup</title>"
         "<style>"
         "body{font-family:-apple-system,Segoe UI,sans-serif;background:#e8f3fa;color:#0e2438;margin:0;padding:18px;}"
         ".card{max-width:520px;margin:0 auto;background:#fff;border:1px solid #7da2ce;border-radius:10px;padding:18px;box-shadow:0 6px 20px rgba(10,40,70,.12);}"
         "h1{margin:0 0 6px;font-size:22px;color:#083868;}"
+        "h2{margin:16px 0 6px;font-size:15px;color:#0b4b82;border-top:1px solid #dce8f2;padding-top:12px;}"
         "p,li{font-size:14px;line-height:1.45;}"
-        "ol{padding-left:20px;margin:10px 0 14px;}"
-        "label{display:block;font-weight:600;margin:12px 0 5px;font-size:14px;}"
-        "input[type=text],textarea{width:100%;box-sizing:border-box;padding:10px;border:1px solid #8aa8c8;border-radius:6px;font-size:14px;}"
-        "textarea{min-height:110px;font-family:monospace;}"
-        ".row{display:flex;gap:10px;align-items:center;margin-top:8px;}"
+        "label{display:block;font-weight:600;margin:10px 0 4px;font-size:13px;}"
+        "input[type=text],input[type=password],textarea{width:100%;box-sizing:border-box;padding:9px;border:1px solid #8aa8c8;border-radius:6px;font-size:14px;}"
+        "textarea{min-height:95px;font-family:monospace;}"
         "button{margin-top:14px;width:100%;padding:12px;border:0;border-radius:6px;background:#0c72c8;color:#fff;font-size:16px;font-weight:600;cursor:pointer;}"
         "button:hover{background:#095ca3;}"
         ".err{background:#fde8e8;border:1px solid #e06c6c;color:#7f1d1d;padding:10px;border-radius:6px;margin:10px 0;font-size:14px;}"
-        ".tip{font-size:12px;color:#3d5a75;margin-top:6px;}"
+        ".warn{background:#fff8e1;border:1px solid #e6c25b;color:#664d03;padding:8px 10px;border-radius:6px;margin:8px 0;font-size:12px;}"
+        ".tip{font-size:12px;color:#3d5a75;margin-top:4px;}"
         "</style></head><body><div class='card'>"
-        "<h1>YTM-3DS Sign In</h1>"
-        "<p>Send your YouTube Music session directly to your 3DS / 2DS over local Wi-Fi.</p>") +
+        "<h1>YTM-3DS Wi-Fi Setup</h1>"
+        "<div class='warn'>Use only on your trusted home Wi-Fi (local HTTP). Portal auto-closes in 3 minutes or after 5 failed PIN attempts.</div>") +
         errHtml +
-        "<ol>"
-        "<li>Open <a href='https://music.youtube.com' target='_blank' rel='noopener'>music.youtube.com</a> and sign in.</li>"
-        "<li>Use any of these: select a <b>cookies.txt</b> file below, paste your <b>Cookie:</b> header, or paste <b>Copy as cURL</b> from DevTools Network tab.</li>"
-        "<li>Enter the 4-digit PIN shown on your 3DS / 2DS and tap <b>Connect</b>.</li>"
-        "</ol>"
         "<form method='POST' action='/login'>"
-        "<label for='pin'>4-Digit PIN (from 3DS / 2DS screen)</label>"
-        "<input id='pin' name='pin' type='text' inputmode='numeric' maxlength='4' required placeholder='1234'>"
-        "<label for='file'>Option 1: Load cookies.txt file</label>"
+        "<label for='pin'>6-Digit PIN (from 3DS / 2DS screen)</label>"
+        "<input id='pin' name='pin' type='text' inputmode='numeric' maxlength='6' required placeholder='123456'>"
+        "<h2>1. Self-Hosted Audio Proxy (for streaming)</h2>"
+        "<label for='proxy_url'>Proxy URL (e.g. http://192.168.1.50:8787 or https://...)</label>"
+        "<input id='proxy_url' name='proxy_url' type='text' maxlength='256' value='" + htmlEscape(proxyUrl) + "' placeholder='http://192.168.1.50:8787'>"
+        "<label for='proxy_token'>Proxy Token (X-Proxy-Token)</label>"
+        "<input id='proxy_token' name='proxy_token' type='password' maxlength='256' value='" + htmlEscape(proxyToken) + "' placeholder='your-proxy-token'>"
+        "<div class='tip'>Run <code>python3 proxy/ytm_proxy.py</code> on your PC/Pi/VPS. Leave blank to keep existing proxy.</div>"
+        "<h2>2. YouTube Music Cookies (optional if already signed in)</h2>"
+        "<label for='file'>Load cookies.txt file</label>"
         "<input id='file' type='file' accept='.txt,text/plain'>"
-        "<label for='cookies'>Option 2: Paste Cookie header / Copy as cURL / cookies.txt</label>"
-        "<textarea id='cookies' name='cookies' required placeholder='Cookie: SAPISID=...; ...'></textarea>"
-        "<div class='tip'>Sent directly to your 3DS over your home Wi-Fi. Never leaves your local network.</div>"
-        "<button type='submit'>Connect to 3DS / 2DS</button>"
+        "<label for='cookies'>Or paste Cookie header / Copy as cURL / cookies.txt</label>"
+        "<textarea id='cookies' name='cookies' placeholder='Optional if only updating Proxy URL/Token'></textarea>"
+        "<button type='submit'>Save &amp; Connect</button>"
         "</form>"
         "<script>"
         "document.getElementById('file').addEventListener('change',function(e){"
@@ -215,16 +273,30 @@ std::string buildLoginPage(const std::string& errorMsg) {
         "</script></div></body></html>";
 }
 
-std::string buildSuccessPage() {
+std::string buildSuccessPage(const std::string& detail) {
     return "<!doctype html><html><head><meta charset='utf-8'>"
            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
            "<title>YTM-3DS Connected</title>"
            "<style>body{font-family:-apple-system,Segoe UI,sans-serif;background:#e8f7ee;color:#0d3b22;padding:24px;}"
            ".card{max-width:440px;margin:30px auto;background:#fff;border:1px solid #4caf73;border-radius:10px;padding:22px;text-align:center;}"
            "h1{margin:0 0 8px;color:#0c7a36;}</style></head><body><div class='card'>"
-           "<h1>Connected!</h1>"
-           "<p>Your YouTube Music account is saved on your 3DS / 2DS. You can close this tab.</p>"
-           "</div></body></html>";
+           "<h1>Saved!</h1><p>" + htmlEscape(detail) + "</p>"
+           "<p>You can close this tab.</p></div></body></html>";
+}
+
+bool isHostAllowed(const std::string& hdrs, const std::string& expectedHost) {
+    size_t p = 0;
+    while (p < hdrs.size()) {
+        size_t nl = hdrs.find("\r\n", p);
+        std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+        if (line.size() > 5 && strncasecmp(line.c_str(), "Host:", 5) == 0) {
+            std::string host = trimAscii(line.substr(5));
+            return host == expectedHost;
+        }
+        if (nl == std::string::npos) break;
+        p = nl + 2;
+    }
+    return false;
 }
 
 } // namespace
@@ -233,7 +305,9 @@ LoginPortal::~LoginPortal() {
     stop();
 }
 
-bool LoginPortal::start(uint16_t port) {
+bool LoginPortal::start(uint16_t port,
+                        const std::string& currentProxyUrl,
+                        const std::string& currentProxyToken) {
     stop();
 
     u32 ip = static_cast<u32>(gethostid());
@@ -266,14 +340,18 @@ bool LoginPortal::start(uint16_t port) {
     const char* ipStr = inet_ntoa(inAddr);
     snprintf(ipBuf, sizeof(ipBuf), "%s", ipStr ? ipStr : "0.0.0.0");
 
-    int pinNum = 1000 + (rand() % 9000);
-    char pinBuf[8]{};
-    snprintf(pinBuf, sizeof(pinBuf), "%04d", pinNum);
-
     m_listenFd = fd;
     m_port = port;
-    m_url = std::string("http://") + ipBuf + ":" + std::to_string(port);
-    m_pin = pinBuf;
+    m_failedAttempts = 0;
+    m_expiresAtMs = osGetTime() + kPortalTtlMs;
+    m_expectedHost = std::string(ipBuf) + ":" + std::to_string(port);
+    m_url = "http://" + m_expectedHost;
+    m_pin = generatePin6();
+    m_initialProxyUrl = currentProxyUrl;
+    m_initialProxyToken = currentProxyToken;
+    m_submittedProxyUrl.clear();
+    m_submittedProxyToken.clear();
+    m_hasSubmittedProxy = false;
     return true;
 }
 
@@ -282,12 +360,22 @@ void LoginPortal::stop() {
         close(m_listenFd);
         m_listenFd = -1;
     }
+    m_failedAttempts = 0;
+    m_expiresAtMs = 0;
+    m_expectedHost.clear();
     m_url.clear();
-    m_pin.clear();
+    zeroizeStr(m_pin);
+    zeroizeStr(m_initialProxyToken);
 }
 
 LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
     if (m_listenFd < 0) return LoginPortalEvent::None;
+
+    if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+        stop();
+        if (outMessage) *outMessage = "Wi-Fi Portal expired (3 min timeout)";
+        return LoginPortalEvent::Error;
+    }
 
     LoginPortalEvent lastEvent = LoginPortalEvent::None;
     for (int handled = 0; handled < 4; ++handled) {
@@ -305,13 +393,23 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
 
         std::string msg;
         bool signedIn = false;
-        handleClient(clientFd, msg, signedIn);
+        bool proxySaved = false;
+        handleClient(clientFd, msg, signedIn, proxySaved);
         gracefulClose(clientFd);
 
         if (outMessage && !msg.empty()) *outMessage = msg;
         if (signedIn) {
             stop();
             return LoginPortalEvent::SignedIn;
+        }
+        if (proxySaved) {
+            stop();
+            return LoginPortalEvent::ProxySaved;
+        }
+        if (m_failedAttempts >= kMaxPinAttempts) {
+            stop();
+            if (outMessage) *outMessage = "Wi-Fi Portal locked (too many PIN attempts)";
+            return LoginPortalEvent::Error;
         }
         if (!msg.empty()) {
             lastEvent = LoginPortalEvent::Error;
@@ -320,7 +418,7 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
     return lastEvent;
 }
 
-bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSignedIn) {
+bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSignedIn, bool& outProxySaved) {
     std::string req;
     req.reserve(4096);
     char buf[2048];
@@ -338,7 +436,6 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
             break;
         }
         if (pr == 0) {
-            // If a browser opened a speculative preconnect socket without sending data, don't stall
             if (req.empty() && osGetTime() + 2400 < deadline) continue;
             if (req.empty()) break;
             continue;
@@ -357,7 +454,6 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
             headerEnd = req.find("\r\n\r\n");
             if (headerEnd != std::string::npos) {
                 std::string hdrs = req.substr(0, headerEnd);
-                // Parse Content-Length (case-insensitive)
                 size_t p = 0;
                 while (p < hdrs.size()) {
                     size_t nl = hdrs.find("\r\n", p);
@@ -379,43 +475,90 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
         }
     }
 
-    if (req.empty()) {
+    if (req.empty() || headerEnd == std::string::npos) {
         return false;
     }
 
-    if (req.rfind("GET /favicon.ico", 0) == 0) {
+    std::string hdrs = req.substr(0, headerEnd);
+    // Q5: Reject DNS rebinding / mismatched Host headers
+    if (!isHostAllowed(hdrs, m_expectedHost)) {
+        sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Invalid Host header</body></html>");
+        return false;
+    }
+
+    size_t firstLineEnd = hdrs.find("\r\n");
+    std::string reqLine = (firstLineEnd == std::string::npos) ? hdrs : hdrs.substr(0, firstLineEnd);
+
+    if (reqLine.rfind("GET /favicon.ico ", 0) == 0) {
         sendNoContent(clientFd);
         return true;
     }
 
-    if (req.rfind("GET ", 0) == 0) {
-        sendHttpResponse(clientFd, 200, "OK", buildLoginPage(""));
+    if (reqLine.rfind("GET / ", 0) == 0) {
+        sendHttpResponse(clientFd, 200, "OK", buildLoginPage("", m_initialProxyUrl, m_initialProxyToken));
         return true;
     }
 
-    if (req.rfind("POST /login", 0) == 0 && headerEnd != std::string::npos) {
+    if (reqLine.rfind("POST /login ", 0) == 0) {
         std::string body = req.substr(headerEnd + 4);
-        std::string submittedPin = extractFormField(body, "pin");
-        std::string cookiesText = extractFormField(body, "cookies");
+        std::string submittedPin = trimAscii(extractFormField(body, "pin"));
+        std::string cookiesText = trimAscii(extractFormField(body, "cookies"));
+        std::string proxyUrl = trimAscii(extractFormField(body, "proxy_url"));
+        std::string proxyToken = trimAscii(extractFormField(body, "proxy_token"));
 
-        if (submittedPin != m_pin) {
-            sendHttpResponse(clientFd, 403, "Forbidden", buildLoginPage("Incorrect PIN. Check the 4-digit PIN on your 3DS / 2DS."));
-            outMsg = "Portal: wrong PIN entered";
+        if (!constantTimeEq(submittedPin, m_pin)) {
+            ++m_failedAttempts;
+            int left = kMaxPinAttempts - m_failedAttempts;
+            std::string err = (left > 0)
+                ? ("Incorrect PIN (" + std::to_string(left) + " attempts left).")
+                : "Too many failed PIN attempts. Portal closed.";
+            sendHttpResponse(clientFd, 403, "Forbidden", buildLoginPage(err, proxyUrl, proxyToken));
+            outMsg = "Portal: wrong PIN";
             return false;
         }
 
-        SdLibrary::ensureDirectories();
-        std::string err;
-        if (YtmAuth::saveAndLoadRaw(cookiesText, &err)) {
-            sendHttpResponse(clientFd, 200, "OK", buildSuccessPage());
-            outMsg = "Signed in via Wi-Fi portal!";
-            outSignedIn = true;
+        // Strip trailing slash from proxyUrl
+        while (!proxyUrl.empty() && proxyUrl.back() == '/') {
+            proxyUrl.pop_back();
+        }
+        bool hasProxy = !proxyUrl.empty() && proxyUrl.size() <= 256 && proxyToken.size() <= 256;
+        if (hasProxy) {
+            m_submittedProxyUrl = proxyUrl;
+            m_submittedProxyToken = proxyToken;
+            m_hasSubmittedProxy = true;
+        }
+
+        if (!cookiesText.empty()) {
+            SdLibrary::ensureDirectories();
+            std::string err;
+            if (YtmAuth::saveAndLoadRaw(cookiesText, &err)) {
+                sendHttpResponse(clientFd, 200, "OK",
+                                 buildSuccessPage(hasProxy
+                                     ? "YouTube Music account and Stream Proxy saved on your 3DS / 2DS."
+                                     : "YouTube Music account saved on your 3DS / 2DS."));
+                outMsg = hasProxy ? "Signed in + Proxy saved!" : "Signed in via Wi-Fi portal!";
+                outSignedIn = true;
+                return true;
+            } else {
+                sendHttpResponse(clientFd, 400, "Bad Request",
+                                 buildLoginPage(err.empty() ? "Invalid cookies." : err, proxyUrl, proxyToken));
+                outMsg = "Portal: " + (err.empty() ? "invalid cookies" : err);
+                return false;
+            }
+        }
+
+        if (hasProxy) {
+            sendHttpResponse(clientFd, 200, "OK",
+                             buildSuccessPage("Stream Proxy URL and Token saved on your 3DS / 2DS."));
+            outMsg = "Stream Proxy saved!";
+            outProxySaved = true;
             return true;
-        } else {
-            sendHttpResponse(clientFd, 400, "Bad Request", buildLoginPage(err.empty() ? "Invalid cookies." : err));
-            outMsg = "Portal: " + (err.empty() ? "invalid cookies" : err);
-            return false;
         }
+
+        sendHttpResponse(clientFd, 400, "Bad Request",
+                         buildLoginPage("Enter a Proxy URL or YouTube Music cookies.", proxyUrl, proxyToken));
+        outMsg = "Portal: nothing submitted";
+        return false;
     }
 
     sendHttpResponse(clientFd, 404, "Not Found", "<html><body>Not Found</body></html>");

@@ -38,7 +38,9 @@ public:
                                std::atomic<bool>* cancelFlag = nullptr,
                                std::function<void(size_t, size_t)> onProgress = nullptr,
                                std::string* outError = nullptr,
-                               const char* userAgent = nullptr);
+                               const char* userAgent = nullptr,
+                               const std::vector<std::string>& extraHeaders = {},
+                               bool allowPlainHttp = false);
 
     static std::string urlEncode(const std::string& value);
 };

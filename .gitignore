@@ -10,3 +10,5 @@ romfs/gfx/*.t3x
 ytm-3ds-sd.zip
 assets_src/*.png
 assets_src/svg/*.png
+proxy/cache/
+proxy/__pycache__/

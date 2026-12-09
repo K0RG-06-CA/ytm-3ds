@@ -75,17 +75,26 @@ grep -E '^(#|.*youtube\.com\t)' ~/Desktop/all_cookies.txt > ~/Desktop/cookies.tx
 rm ~/Desktop/all_cookies.txt
 ```
 
-#### Step 2: Send cookies to your 3DS / 2DS
-1. Open the **Library** tab (or `Settings -> Google Auth`) on your 3DS / 2DS and press `A` or tap to start **Wi-Fi Sign-In**.
+#### Step 2: Send cookies & proxy settings to your 3DS / 2DS
+1. Open the **Library** tab (or `Settings -> Stream Proxy` / `Google Auth`) on your 3DS / 2DS and press `A` or tap to start **Wi-Fi Setup**.
 2. On a phone or PC on the **same Wi-Fi**, open the local URL shown on your 3DS / 2DS (for example `http://192.168.1.42:8080`).
-3. Enter the **4-digit PIN** shown on your 3DS / 2DS screen, then upload `cookies.txt` or paste your `Copy as cURL` / `Cookie:` header and click **Connect**.
+3. Enter the **6-digit PIN** shown on your 3DS / 2DS screen, enter your **Stream Proxy URL & Token** (optional if offline-only) and/or upload `cookies.txt` (or paste `Copy as cURL`), and click **Save & Connect**.
 4. *(Alternative without Wi-Fi Portal)* Copy `cookies.txt` directly to `sdmc:/3ds/ytm-3ds/cookies.txt` on your SD card and press `X` on the Library tab.
 
+#### Self-Hosted Audio Proxy (Recommended for Online Streaming)
+YouTube now enforces Proof-of-Origin (PO) tokens and SABR streaming on most playback clients, which cannot run natively on a 3DS. Run the included lightweight proxy on your PC, Raspberry Pi, or VPS:
+
+```bash
+python3 proxy/ytm_proxy.py --cookies-from-browser firefox
+```
+
+It prints a **Proxy URL** and **Proxy Token** that you paste into the YTM-3DS Wi-Fi Setup page. See [proxy/README.md](proxy/README.md) for full details.
+
 #### How Sign-In Works & Safety
-- **Stays on your local network:** Wi-Fi Sign-In runs a temporary local HTTP server directly on your 3DS / 2DS protected by a random 4-digit PIN, and shuts down automatically as soon as you connect (or press `B`). Your cookies are never sent to any third-party server.
-- **Direct HTTPS to YouTube Music:** YTM-3DS uses `SAPISID` / `__Secure-3PAPISID` to generate standard `SAPISIDHASH` headers and connects directly to `music.youtube.com` over TLS 1.2+ using bundled CA certificates (`romfs/certs/cacert.pem`).
-- **YouTube-only filtering:** When parsing `cookies.txt`, YTM-3DS ignores cookies from non-YouTube domains and rejects files larger than 64 KB.
-- **Clean sign-out:** Choosing `Settings -> Google Auth -> Sign Out` securely zeroes your session from RAM (`mbedtls_platform_zeroize`) and deletes `sdmc:/3ds/ytm-3ds/cookies.txt`.
+- **Stays on your local network:** Wi-Fi Setup runs a temporary local HTTP server on your 3DS / 2DS protected by a 6-digit PIN, 5-attempt lockout, 3-minute auto-expiry, and strict `Host` header check, shutting down immediately once you connect (or press `B`). Use only on a trusted home Wi-Fi network.
+- **Direct HTTPS to YouTube Music:** YTM-3DS uses `SAPISID` / `__Secure-3PAPISID` to generate standard `SAPISIDHASH` headers and connects directly to `music.youtube.com` over TLS 1.2+ using bundled CA certificates (`romfs/certs/cacert.pem`). If you use a Brand Account or secondary Google account, adjust `Settings -> AuthUser Idx` (`0..3`).
+- **YouTube-only cookie filtering:** YTM-3DS persists only YouTube auth cookies (ignoring unrelated sites) and rejects files larger than 64 KB.
+- **Clean sign-out:** Choosing `Settings -> Google Auth -> Sign Out` securely zeroes your session from RAM (`mbedtls_platform_zeroize`), overwrites `sdmc:/3ds/ytm-3ds/cookies.txt` with zeros, and deletes it.
 - **Keep cookies private:** Treat `cookies.txt` like a password—never share it or upload it publicly. If you ever think it was exposed, signing out of YouTube Music in your browser (or revoking the session in your Google Account security settings) invalidates it.
 
 ### Offline Music

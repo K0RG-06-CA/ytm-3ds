@@ -46,6 +46,8 @@ bool App::init() {
     HttpClient::init();
     SdLibrary::ensureDirectories();
     SdLibrary::loadSettings(m_settings);
+    YtmAuth::setAuthUser(m_settings.authUser);
+    YtmApi::setProxy(m_settings.proxyUrl, m_settings.proxyToken);
     bool signedIn = YtmAuth::loadFromSd();
 
     m_rendererReady = m_renderer.init();
@@ -201,14 +203,25 @@ void App::pollLoginPortal() {
     if (!m_loginPortal.isRunning()) return;
     std::string msg;
     LoginPortalEvent ev = m_loginPortal.poll(&msg);
-    if (ev == LoginPortalEvent::SignedIn) {
-        m_playlists.clear();
-        m_homeTracks.clear();
-        m_inPlaylistDetail = false;
-        m_statusBanner = "Signed in! Loading playlists...";
-        m_statusTimerFrames = 180;
-        if (!m_settings.offlineOnly && m_wifiConnected) {
-            loadLibraryPlaylists();
+    if (ev == LoginPortalEvent::SignedIn || ev == LoginPortalEvent::ProxySaved) {
+        if (m_loginPortal.hasSubmittedProxy()) {
+            m_settings.proxyUrl = m_loginPortal.submittedProxyUrl();
+            m_settings.proxyToken = m_loginPortal.submittedProxyToken();
+            YtmApi::setProxy(m_settings.proxyUrl, m_settings.proxyToken);
+            SdLibrary::saveSettings(m_settings);
+        }
+        if (ev == LoginPortalEvent::SignedIn) {
+            m_playlists.clear();
+            m_homeTracks.clear();
+            m_inPlaylistDetail = false;
+            m_statusBanner = !msg.empty() ? msg : "Signed in! Loading playlists...";
+            m_statusTimerFrames = 180;
+            if (!m_settings.offlineOnly && m_wifiConnected) {
+                loadLibraryPlaylists();
+            }
+        } else {
+            m_statusBanner = !msg.empty() ? msg : "Stream Proxy saved!";
+            m_statusTimerFrames = 180;
         }
     } else if (ev == LoginPortalEvent::Error && !msg.empty()) {
         m_statusBanner = msg;
@@ -357,7 +370,7 @@ void App::startLoginPortal() {
         m_statusTimerFrames = 180;
         return;
     }
-    if (m_loginPortal.start(8080)) {
+    if (m_loginPortal.start(8080, m_settings.proxyUrl, m_settings.proxyToken)) {
         m_activeTab = PivotTab::Library;
         m_inPlaylistDetail = false;
         m_statusBanner = "Open " + m_loginPortal.url() + " on phone/PC";
@@ -768,13 +781,25 @@ void App::activateSelectedItem() {
                     startLoginPortal();
                 }
                 return;
-            case 3: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
-            case 4: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
-            case 5: m_settings.offlineOnly = !m_settings.offlineOnly; break;
-            case 6: m_settings.shuffle = !m_settings.shuffle; break;
-            case 7: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
-            case 8: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
-            case 9: {
+            case 3:
+                startLoginPortal();
+                return;
+            case 4:
+                m_settings.authUser = (m_settings.authUser + 1) % 4;
+                YtmAuth::setAuthUser(m_settings.authUser);
+                SdLibrary::saveSettings(m_settings);
+                m_playlists.clear();
+                m_homeTracks.clear();
+                m_statusBanner = "AuthUser set to " + std::to_string(m_settings.authUser) + " (re-open Library)";
+                m_statusTimerFrames = 180;
+                return;
+            case 5: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
+            case 6: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
+            case 7: m_settings.offlineOnly = !m_settings.offlineOnly; break;
+            case 8: m_settings.shuffle = !m_settings.shuffle; break;
+            case 9: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
+            case 10: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
+            case 11: {
                 int n = SdLibrary::clearCache();
                 m_cacheDirty = true;
                 refreshCacheSizeLabel();
@@ -1093,7 +1118,7 @@ const std::vector<Track>* App::currentList() const {
 }
 
 int App::currentListCount() const {
-    if (m_activeTab == PivotTab::Settings) return 10;
+    if (m_activeTab == PivotTab::Settings) return 12;
     if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
         return YtmAuth::isSignedIn() ? static_cast<int>(m_playlists.size()) : 0;
     }

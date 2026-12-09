@@ -60,8 +60,10 @@ uint32_t NetWorker::enqueue(NetJob job) {
     job.seq = seq;
 
     LightLock_Lock(&m_lock);
-    // Deduplicate pending cover/lyrics jobs for snappy skipping
-    if (job.type == NetJobType::FetchCover || job.type == NetJobType::FetchLyrics) {
+    // Q8: Deduplicate pending StreamTrack, FetchCover, and FetchLyrics jobs
+    if (job.type == NetJobType::StreamTrack ||
+        job.type == NetJobType::FetchCover ||
+        job.type == NetJobType::FetchLyrics) {
         m_jobs.erase(std::remove_if(m_jobs.begin(), m_jobs.end(),
                                     [&](const NetJob& j) { return j.type == job.type; }),
                      m_jobs.end());
@@ -115,6 +117,7 @@ void NetWorker::workerLoop() {
             job = std::move(m_jobs.front());
             m_jobs.pop_front();
             hasJob = true;
+            m_cancel.store(false);
         }
         LightLock_Unlock(&m_lock);
 
@@ -125,7 +128,6 @@ void NetWorker::workerLoop() {
             continue;
         }
 
-        m_cancel.store(false);
         m_busy.store(true);
         executeJob(job);
     }

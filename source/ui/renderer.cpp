@@ -628,20 +628,24 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         };
         const char* repeatStr = (state.settings.repeat == RepeatMode::Off) ? "OFF"
                               : (state.settings.repeat == RepeatMode::All) ? "ALL" : "ONE";
-        SettingRow rows[10] = {
+        bool hasProxy = !state.settings.proxyUrl.empty();
+        SettingRow rows[12] = {
             {"UI Theme", "Win Vista / Metro", "VISTA", false, true},
             {"Wallpaper", "Aurora / Asadal", wallpaperNameFor(state.settings.wallpaper), false, true},
-            {"Google Auth", state.signedIn ? "Press A to sign out" : "Press A for Wi-Fi Sign-In",
+            {"Google Auth", state.signedIn ? "Press A to sign out" : "Press A for Wi-Fi Setup",
              state.signedIn ? "SIGN OUT" : "SIGN IN", false, state.signedIn},
+            {"Stream Proxy", hasProxy ? truncate(state.settings.proxyUrl, 24) : "Press A to set via Wi-Fi",
+             hasProxy ? "SET" : "OFF", false, hasProxy},
+            {"AuthUser Idx", "Brand / 2nd Google acct", std::to_string(state.settings.authUser), false, state.settings.authUser > 0},
             {"Pocket Mode", "Play with lid closed", state.settings.pocketModeEnabled ? "ON" : "OFF", true, state.settings.pocketModeEnabled},
             {"Pocket L/R", "Shoulder skip in pocket", state.settings.pocketShoulderSkip ? "ON" : "OFF", true, state.settings.pocketShoulderSkip},
             {"Offline Only", "Skip Wi-Fi calls", state.settings.offlineOnly ? "ON" : "OFF", true, state.settings.offlineOnly},
             {"Shuffle", "Randomize queue", state.settings.shuffle ? "ON" : "OFF", true, state.settings.shuffle},
             {"Repeat", "Off / All / One", repeatStr, false, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent", "Metro highlight color", accentNameForIndex(state.settings.accentIndex), false, true},
-            {"Clear Cache", "YTM-3DS v1.0.5", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false, false}
+            {"Clear Cache", "YTM-3DS v1.1.0", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false, false}
         };
-        totalItems = 10;
+        totalItems = 12;
 
         for (int i = 0; i < AERO_VIS_ROWS; ++i) {
             int idx = safeScroll + i;
@@ -662,25 +666,23 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
                           rows[idx].value);
         }
     } else if (state.activeTab == PivotTab::Library && !state.inPlaylistDetail) {
-        if (!state.signedIn) {
-            if (state.loginPortalActive) {
-                drawAeroSprite(aero_ico_wifi_idx, 16.0f, 44.0f, 0.34f, 18.0f, 18.0f);
-                drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Wi-Fi Sign-In Ready");
-                drawText(16.0f, 70.0f, FONT_CAPTION, AERO_TEXT_SECOND, "1. Open on phone or PC (same Wi-Fi):");
-                drawText(16.0f, 92.0f, FONT_ROW_TITLE, AERO_ACCENT_BLUE, state.loginPortalUrl);
-                drawText(16.0f, 118.0f, FONT_ROW_TITLE, AERO_ACCENT_GREEN, "2. PIN:  " + state.loginPortalPin);
-                drawText(16.0f, 148.0f, FONT_CAPTION, AERO_TEXT_MUTED,
-                         std::string("Press ") + GLYPH_B + " to cancel");
-            } else {
-                drawAeroSprite(aero_ico_wifi_idx, 16.0f, 44.0f, 0.34f, 18.0f, 18.0f);
-                drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Sign In to YouTube Music");
-                drawText(16.0f, 72.0f, FONT_SUBTITLE, AERO_ACCENT_BLUE,
-                         std::string("Tap or press ") + GLYPH_A + " for Wi-Fi Sign-In");
-                drawText(16.0f, 96.0f, FONT_CAPTION, AERO_TEXT_SECOND, "Send login from phone or PC browser.");
-                drawText(16.0f, 114.0f, FONT_CAPTION, AERO_TEXT_MUTED, "No SD card removal needed.");
-                drawText(16.0f, 142.0f, FONT_MICRO, AERO_TEXT_MUTED,
-                         std::string("Or press ") + GLYPH_X + " to reload SD cookies.txt");
-            }
+        if (state.loginPortalActive) {
+            drawAeroSprite(aero_ico_wifi_idx, 16.0f, 44.0f, 0.34f, 18.0f, 18.0f);
+            drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Wi-Fi Setup Ready");
+            drawText(16.0f, 70.0f, FONT_CAPTION, AERO_TEXT_SECOND, "1. Open on phone or PC (same Wi-Fi):");
+            drawText(16.0f, 92.0f, FONT_ROW_TITLE, AERO_ACCENT_BLUE, state.loginPortalUrl);
+            drawText(16.0f, 118.0f, FONT_ROW_TITLE, AERO_ACCENT_GREEN, "2. PIN:  " + state.loginPortalPin);
+            drawText(16.0f, 148.0f, FONT_CAPTION, AERO_TEXT_MUTED,
+                     std::string("Press ") + GLYPH_B + " to cancel (3 min timeout)");
+        } else if (!state.signedIn) {
+            drawAeroSprite(aero_ico_wifi_idx, 16.0f, 44.0f, 0.34f, 18.0f, 18.0f);
+            drawText(40.0f, 44.0f, FONT_ROW_TITLE, AERO_TEXT_PRIMARY, "Sign In to YouTube Music");
+            drawText(16.0f, 72.0f, FONT_SUBTITLE, AERO_ACCENT_BLUE,
+                     std::string("Tap or press ") + GLYPH_A + " for Wi-Fi Setup");
+            drawText(16.0f, 96.0f, FONT_CAPTION, AERO_TEXT_SECOND, "Configure Proxy & cookies from browser.");
+            drawText(16.0f, 114.0f, FONT_CAPTION, AERO_TEXT_MUTED, "No SD card removal needed.");
+            drawText(16.0f, 142.0f, FONT_MICRO, AERO_TEXT_MUTED,
+                     std::string("Or press ") + GLYPH_X + " to reload SD cookies.txt");
         } else {
             const auto* playlists = state.visiblePlaylists;
             totalItems = playlists ? static_cast<int>(playlists->size()) : 0;
@@ -957,21 +959,24 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
         struct SettingRow { const char* label; std::string value; bool on; };
         const char* repeatStr = (state.settings.repeat == RepeatMode::Off) ? "OFF"
                               : (state.settings.repeat == RepeatMode::All) ? "ALL" : "ONE";
-        SettingRow rows[10] = {
+        bool hasProxy = !state.settings.proxyUrl.empty();
+        SettingRow rows[12] = {
             {"UI Theme", "METRO", true},
             {"Win Vista Wallpaper", wallpaperNameFor(state.settings.wallpaper), true},
             {"Google Auth", state.signedIn ? "SIGN OUT" : "SIGN IN", state.signedIn},
+            {"Stream Proxy", hasProxy ? "SET" : "OFF", hasProxy},
+            {"AuthUser Index", std::to_string(state.settings.authUser), state.settings.authUser > 0},
             {"Pocket Mode (Lid-Closed Play)", state.settings.pocketModeEnabled ? "ON" : "OFF", state.settings.pocketModeEnabled},
             {"Pocket L/R Track Skip", state.settings.pocketShoulderSkip ? "ON" : "OFF", state.settings.pocketShoulderSkip},
             {"Offline SD-Only Mode", state.settings.offlineOnly ? "ON" : "OFF", state.settings.offlineOnly},
             {"Shuffle Queue", state.settings.shuffle ? "ON" : "OFF", state.settings.shuffle},
             {"Repeat Mode", repeatStr, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true},
-            {"Clear Cache (v1.0.5)", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false}
+            {"Clear Cache (v1.1.0)", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false}
         };
         for (int i = 0; i < VISIBLE_ROWS; ++i) {
             int idx = safeScroll + i;
-            if (idx < 0 || idx >= 10) break;
+            if (idx < 0 || idx >= 12) break;
             float ry = bodyY + i * ROW_HEIGHT;
             bool sel = (idx == state.selectedIndex);
             drawRowBg(ry, sel, false);
@@ -981,24 +986,23 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             drawTextCentered(pillX + 34.0f, ry + 11.0f, FONT_MICRO, COLOR_TEXT_PRIMARY, rows[idx].value);
         }
     } else if (state.activeTab == PivotTab::Library && !state.inPlaylistDetail) {
-        if (!state.signedIn) {
+        if (state.loginPortalActive) {
             C2D_DrawRectSolid(12.0f, bodyY + 6.0f, 0.3f, 3.0f, 128.0f, accent);
-            if (state.loginPortalActive) {
-                drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Wi-Fi Sign-In Ready");
-                drawText(22.0f, bodyY + 30.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "1. Open on phone or PC:");
-                drawText(22.0f, bodyY + 52.0f, FONT_ROW_TITLE, accent, state.loginPortalUrl);
-                drawText(22.0f, bodyY + 78.0f, FONT_ROW_TITLE, COLOR_SUCCESS, "2. PIN:  " + state.loginPortalPin);
-                drawText(22.0f, bodyY + 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
-                         std::string("Press ") + GLYPH_B + " to cancel");
-            } else {
-                drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Sign In to YouTube Music");
-                drawText(22.0f, bodyY + 32.0f, FONT_SUBTITLE, accent,
-                         std::string("Tap or press ") + GLYPH_A + " for Wi-Fi Sign-In");
-                drawText(22.0f, bodyY + 58.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "Send login from phone or PC browser.");
-                drawText(22.0f, bodyY + 78.0f, FONT_CAPTION, COLOR_TEXT_MUTED, "No SD card removal needed.");
-                drawText(22.0f, bodyY + 106.0f, FONT_MICRO, COLOR_TEXT_MUTED,
-                         std::string("Or press ") + GLYPH_X + " to reload SD cookies.txt");
-            }
+            drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Wi-Fi Setup Ready");
+            drawText(22.0f, bodyY + 30.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "1. Open on phone or PC:");
+            drawText(22.0f, bodyY + 52.0f, FONT_ROW_TITLE, accent, state.loginPortalUrl);
+            drawText(22.0f, bodyY + 78.0f, FONT_ROW_TITLE, COLOR_SUCCESS, "2. PIN:  " + state.loginPortalPin);
+            drawText(22.0f, bodyY + 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED,
+                     std::string("Press ") + GLYPH_B + " to cancel (3 min)");
+        } else if (!state.signedIn) {
+            C2D_DrawRectSolid(12.0f, bodyY + 6.0f, 0.3f, 3.0f, 128.0f, accent);
+            drawText(22.0f, bodyY + 6.0f, FONT_ROW_TITLE, COLOR_TEXT_PRIMARY, "Sign In to YouTube Music");
+            drawText(22.0f, bodyY + 32.0f, FONT_SUBTITLE, accent,
+                     std::string("Tap or press ") + GLYPH_A + " for Wi-Fi Setup");
+            drawText(22.0f, bodyY + 58.0f, FONT_CAPTION, COLOR_TEXT_SECOND, "Configure Proxy & cookies from browser.");
+            drawText(22.0f, bodyY + 78.0f, FONT_CAPTION, COLOR_TEXT_MUTED, "No SD card removal needed.");
+            drawText(22.0f, bodyY + 106.0f, FONT_MICRO, COLOR_TEXT_MUTED,
+                     std::string("Or press ") + GLYPH_X + " to reload SD cookies.txt");
         } else {
             const auto* playlists = state.visiblePlaylists;
             if (!playlists || playlists->empty()) {

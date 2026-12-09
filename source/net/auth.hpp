@@ -20,6 +20,8 @@ public:
 
     static bool isSignedIn();
     static std::string statusSummary();
+    static void setAuthUser(int index);
+    static int authUser();
 
     // Returns Cookie + Authorization: SAPISIDHASH + X-Origin headers when signed in
     static std::vector<std::string> buildAuthHeaders();
@@ -31,6 +33,7 @@ private:
     static std::string s_cookieHeader;
     static std::string s_sapisid;
     static bool s_signedIn;
+    static int s_authUser;
 };
 
 } // namespace ytm

@@ -81,6 +81,9 @@ struct AppSettings {
     UiTheme uiTheme          = UiTheme::WinVista;
     AeroWallpaper wallpaper  = AeroWallpaper::Aurora;
     int accentIndex          = 0;     // 0=YTM Red, 1=WP Cyan, 2=Lime, 3=Amber, 4=Magenta, 5=Violet
+    int authUser             = 0;     // Google X-Goog-AuthUser index (0..3) for Brand/secondary accounts
+    std::string proxyUrl;             // Optional self-hosted audio proxy (e.g. http://192.168.1.50:8787)
+    std::string proxyToken;           // Shared secret sent as X-Proxy-Token header
 };
 
 } // namespace ytm

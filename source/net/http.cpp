@@ -91,7 +91,8 @@ int progressCallback(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_o
 }
 
 bool applySecurityAndCommonOptions(CURL* curl, long timeoutSec, bool allowRedirects,
-                                   bool enableCompression, std::string* outErr = nullptr) {
+                                   bool enableCompression, std::string* outErr = nullptr,
+                                   bool allowPlainHttp = false) {
     const char* caPath = resolveCaBundlePath();
     if (!caPath) {
         if (outErr) *outErr = "Missing TLS CA bundle (romfs:/certs/cacert.pem)";
@@ -124,8 +125,8 @@ bool applySecurityAndCommonOptions(CURL* curl, long timeoutSec, bool allowRedire
         if (!setOpt(CURLOPT_ACCEPT_ENCODING, static_cast<const char*>(nullptr))) return false;
     }
 
-    // Strict HTTPS-only & TLS 1.2+ certificate verification (fail closed on any option failure)
-    if (!setOpt(CURLOPT_PROTOCOLS_STR, "https")) return false;
+    // Strict HTTPS-only by default (allowPlainHttp is only used for user-configured LAN proxy IPs)
+    if (!setOpt(CURLOPT_PROTOCOLS_STR, allowPlainHttp ? "http,https" : "https")) return false;
     if (!setOpt(CURLOPT_REDIR_PROTOCOLS_STR, "https")) return false;
     if (!setOpt(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2)) return false;
     if (!setOpt(CURLOPT_CAPATH, static_cast<const char*>(nullptr))) return false;
@@ -298,7 +299,9 @@ bool HttpClient::downloadToFile(const std::string& url,
                                 std::atomic<bool>* cancelFlag,
                                 std::function<void(size_t, size_t)> onProgress,
                                 std::string* outError,
-                                const char* userAgent) {
+                                const char* userAgent,
+                                const std::vector<std::string>& extraHeaders,
+                                bool allowPlainHttp) {
     if (!g_initialized.load()) {
         if (outError) *outError = "HttpClient not initialized";
         return false;
@@ -321,12 +324,26 @@ bool HttpClient::downloadToFile(const std::string& url,
         return false;
     }
 
-    // Allow HTTPS redirects for CDN media downloads (no auth headers sent), disable gzip bomb decompression
-    if (!applySecurityAndCommonOptions(curl, 120, true, false, outError)) {
+    // Q7/M11: Disable redirects on media downloads to prevent redirect-host allowlist bypass
+    if (!applySecurityAndCommonOptions(curl, 120, false, false, outError, allowPlainHttp)) {
         fclose(fp);
         remove(tmpPath.c_str());
         curl_easy_cleanup(curl);
         return false;
+    }
+
+    struct curl_slist* headerList = nullptr;
+    if (!extraHeaders.empty()) {
+        std::string hdrErr;
+        if (!appendSafeHeaders(headerList, extraHeaders, hdrErr)) {
+            if (headerList) curl_slist_free_all(headerList);
+            fclose(fp);
+            remove(tmpPath.c_str());
+            curl_easy_cleanup(curl);
+            if (outError) *outError = hdrErr;
+            return false;
+        }
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
     }
 
     if (userAgent && userAgent[0] != '\0') {
@@ -353,6 +370,7 @@ bool HttpClient::downloadToFile(const std::string& url,
 
     bool flushOk = (fflush(fp) == 0 && ferror(fp) == 0);
     bool closeOk = (fclose(fp) == 0);
+    if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
 
     if (res != CURLE_OK || status < 200 || status >= 300 || ctx.downloaded == 0 ||

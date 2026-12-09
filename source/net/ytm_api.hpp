@@ -11,6 +11,9 @@ namespace ytm {
 
 class YtmApi {
 public:
+    static void setProxy(const std::string& url, const std::string& token);
+    static bool hasProxy();
+
     static std::vector<Track> searchSongs(const std::string& query, std::string* outError = nullptr);
     static std::vector<Track> fetchHomeFeed(std::string* outError = nullptr);
 
