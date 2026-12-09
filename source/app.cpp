@@ -128,6 +128,11 @@ void App::aptHookCallback(APT_HookType hook, void* param) {
     auto* self = static_cast<App*>(param);
     if (!self) return;
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) {
+        self->m_netWorker.cancelAll();
+        self->m_loginPortal.stop();
+        if (self->m_player.isPlaying() && !self->m_player.isPaused()) {
+            self->m_player.setPaused(true);
+        }
         if (self->m_gspLcdReady && self->m_backlightsOff) {
             GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
             self->m_backlightsOff = false;

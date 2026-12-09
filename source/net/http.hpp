@@ -37,7 +37,8 @@ public:
                                size_t maxBytes = kDefaultMaxDownloadBytes,
                                std::atomic<bool>* cancelFlag = nullptr,
                                std::function<void(size_t, size_t)> onProgress = nullptr,
-                               std::string* outError = nullptr);
+                               std::string* outError = nullptr,
+                               const char* userAgent = nullptr);
 
     static std::string urlEncode(const std::string& value);
 };

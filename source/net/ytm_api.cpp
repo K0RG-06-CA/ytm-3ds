@@ -82,12 +82,16 @@ std::string buildWebRemixContext() {
     return R"("context":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20241127.01.00","hl":"en","gl":"US"}})";
 }
 
+std::string buildVisionOsContext() {
+    return R"("context":{"client":{"clientName":"VISIONOS","clientVersion":"1.02","deviceMake":"Apple","deviceModel":"RealityDevice17,1","osName":"visionOS","osVersion":"26.5.23O471","hl":"en","gl":"US"}})";
+}
+
 std::string buildAndroidVrContext() {
-    return R"("context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.65.10","deviceMake":"Oculus","deviceModel":"Quest 3","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US"}})";
 }
 
 std::string buildIosContext() {
-    return R"("context":{"client":{"clientName":"IOS","clientVersion":"20.10.4","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"IOS","clientVersion":"21.26.4","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US"}})";
 }
 
 std::string escapeJsonString(const std::string& input) {
@@ -420,6 +424,152 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
     return results;
 }
 
+namespace {
+
+struct PlayerClientProfile {
+    std::string context;
+    const char* userAgent;
+    std::vector<std::string> headers;
+};
+
+std::vector<PlayerClientProfile> buildPlayerProfiles() {
+    // VISIONOS does not require a GVS PO Token or JS deciphering, and returns direct WebM/Opus URLs.
+    // ANDROID_VR and IOS serve as fallbacks. Never attach web browser cookies/SAPISIDHASH here.
+    static constexpr const char* kVisionOsUa =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+    static constexpr const char* kAndroidVrUa =
+        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    static constexpr const char* kIosUa =
+        "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+    return {
+        {
+            buildVisionOsContext(),
+            kVisionOsUa,
+            {
+                "X-YouTube-Client-Name: 101",
+                "X-YouTube-Client-Version: 1.02",
+                std::string("User-Agent: ") + kVisionOsUa
+            }
+        },
+        {
+            buildAndroidVrContext(),
+            kAndroidVrUa,
+            {
+                "X-YouTube-Client-Name: 28",
+                "X-YouTube-Client-Version: 1.65.10",
+                std::string("User-Agent: ") + kAndroidVrUa
+            }
+        },
+        {
+            buildIosContext(),
+            kIosUa,
+            {
+                "X-YouTube-Client-Name: 5",
+                "X-YouTube-Client-Version: 21.26.4",
+                std::string("User-Agent: ") + kIosUa
+            }
+        }
+    };
+}
+
+bool resolveStreamWithProfile(const PlayerClientProfile& profile,
+                              const std::string& videoId,
+                              std::string& outUrl,
+                              AudioFormat& outFormat,
+                              double& outDurationSec,
+                              std::string& outError) {
+    std::string payload = "{" + profile.context +
+        ",\"videoId\":" + escapeJsonString(videoId) +
+        ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
+
+    HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15);
+    if (!resp.ok()) {
+        outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
+        return false;
+    }
+
+    json_error_t jerr {};
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
+    if (!root) {
+        outError = "Player JSON parse error";
+        return false;
+    }
+
+    json_t* details = json_object_get(root, "videoDetails");
+    if (json_is_object(details)) {
+        json_t* len = json_object_get(details, "lengthSeconds");
+        if (json_is_string(len)) {
+            double d = std::strtod(json_string_value(len), nullptr);
+            if (std::isfinite(d) && d >= 0.0 && d <= 86400.0) {
+                outDurationSec = d;
+            }
+        }
+    }
+
+    json_t* sd = json_object_get(root, "streamingData");
+    json_t* formats = sd ? json_object_get(sd, "adaptiveFormats") : nullptr;
+    if (!json_is_array(formats)) {
+        json_t* ps = json_object_get(root, "playabilityStatus");
+        json_t* reason = ps ? json_object_get(ps, "reason") : nullptr;
+        outError = json_is_string(reason) ? json_string_value(reason) : "No adaptiveFormats returned";
+        json_decref(root);
+        return false;
+    }
+
+    std::string bestUrl;
+    int64_t bestBitrate = -1;
+    AudioFormat bestFmt = AudioFormat::Unknown;
+
+    size_t idx = 0;
+    json_t* item = nullptr;
+    json_array_foreach(formats, idx, item) {
+        json_t* mime = json_object_get(item, "mimeType");
+        json_t* url = json_object_get(item, "url");
+        if (!json_is_string(mime) || !json_is_string(url)) continue;
+
+        std::string candidateUrl = json_string_value(url);
+        if (!isAllowedAudioStreamUrl(candidateUrl)) continue;
+
+        std::string m = json_string_value(mime);
+        if (m.find("audio/") == std::string::npos) continue;
+
+        int64_t bitrate = 0;
+        json_t* br = json_object_get(item, "bitrate");
+        if (json_is_integer(br)) bitrate = static_cast<int64_t>(json_integer_value(br));
+
+        AudioFormat fmt = AudioFormat::Unknown;
+        if (m.find("opus") != std::string::npos) {
+            fmt = AudioFormat::Opus;
+        } else if (m.find("mpeg") != std::string::npos || m.find("mp3") != std::string::npos) {
+            fmt = AudioFormat::Mp3;
+        }
+
+        if (fmt == AudioFormat::Opus || (bestFmt == AudioFormat::Unknown && fmt != AudioFormat::Unknown)) {
+            if (fmt == AudioFormat::Opus && bestFmt != AudioFormat::Opus) {
+                bestUrl = std::move(candidateUrl);
+                bestBitrate = bitrate;
+                bestFmt = fmt;
+            } else if (fmt == bestFmt && bitrate > bestBitrate) {
+                bestUrl = std::move(candidateUrl);
+                bestBitrate = bitrate;
+            }
+        }
+    }
+
+    json_decref(root);
+    if (bestUrl.empty()) {
+        outError = "No verified audio stream found";
+        return false;
+    }
+
+    outUrl = std::move(bestUrl);
+    outFormat = bestFmt;
+    return true;
+}
+
+} // namespace
+
 bool YtmApi::resolveAudioStream(const std::string& videoId,
                                 std::string& outUrl,
                                 AudioFormat& outFormat,
@@ -430,119 +580,11 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
         return false;
     }
 
-    struct ClientProfile {
-        std::string context;
-        std::vector<std::string> headers;
-    };
-
-    // Native mobile clients (ANDROID_VR, IOS) return direct WebM/Opus URLs without JS deciphering.
-    // Do NOT attach web browser cookies / SAPISIDHASH here, which causes YouTube to return HTTP 400.
-    ClientProfile profiles[2] = {
-        {
-            buildAndroidVrContext(),
-            {
-                "X-YouTube-Client-Name: 28",
-                "X-YouTube-Client-Version: 1.60.19",
-                "User-Agent: com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-            }
-        },
-        {
-            buildIosContext(),
-            {
-                "X-YouTube-Client-Name: 5",
-                "X-YouTube-Client-Version: 20.10.4",
-                "User-Agent: com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
-            }
-        }
-    };
-
     std::string lastError = "No verified audio stream found";
-    for (const auto& profile : profiles) {
-        std::string payload = "{" + profile.context +
-            ",\"videoId\":" + escapeJsonString(videoId) +
-            ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
-
-        HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15);
-        if (!resp.ok()) {
-            lastError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
-            continue;
-        }
-
-        json_error_t jerr {};
-        json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
-        if (!root) {
-            lastError = "Player JSON parse error";
-            continue;
-        }
-
-        json_t* details = json_object_get(root, "videoDetails");
-        if (json_is_object(details)) {
-            json_t* len = json_object_get(details, "lengthSeconds");
-            if (json_is_string(len)) {
-                double d = std::strtod(json_string_value(len), nullptr);
-                if (std::isfinite(d) && d >= 0.0 && d <= 86400.0) {
-                    outDurationSec = d;
-                }
-            }
-        }
-
-        json_t* sd = json_object_get(root, "streamingData");
-        json_t* formats = sd ? json_object_get(sd, "adaptiveFormats") : nullptr;
-        if (!json_is_array(formats)) {
-            json_t* ps = json_object_get(root, "playabilityStatus");
-            json_t* reason = ps ? json_object_get(ps, "reason") : nullptr;
-            lastError = json_is_string(reason) ? json_string_value(reason) : "No adaptiveFormats returned";
-            json_decref(root);
-            continue;
-        }
-
-        std::string bestUrl;
-        int64_t bestBitrate = -1;
-        AudioFormat bestFmt = AudioFormat::Unknown;
-
-        size_t idx = 0;
-        json_t* item = nullptr;
-        json_array_foreach(formats, idx, item) {
-            json_t* mime = json_object_get(item, "mimeType");
-            json_t* url = json_object_get(item, "url");
-            if (!json_is_string(mime) || !json_is_string(url)) continue;
-
-            std::string candidateUrl = json_string_value(url);
-            if (!isAllowedAudioStreamUrl(candidateUrl)) continue;
-
-            std::string m = json_string_value(mime);
-            if (m.find("audio/") == std::string::npos) continue;
-
-            int64_t bitrate = 0;
-            json_t* br = json_object_get(item, "bitrate");
-            if (json_is_integer(br)) bitrate = static_cast<int64_t>(json_integer_value(br));
-
-            AudioFormat fmt = AudioFormat::Unknown;
-            if (m.find("opus") != std::string::npos) {
-                fmt = AudioFormat::Opus;
-            } else if (m.find("mpeg") != std::string::npos || m.find("mp3") != std::string::npos) {
-                fmt = AudioFormat::Mp3;
-            }
-
-            if (fmt == AudioFormat::Opus || (bestFmt == AudioFormat::Unknown && fmt != AudioFormat::Unknown)) {
-                if (fmt == AudioFormat::Opus && bestFmt != AudioFormat::Opus) {
-                    bestUrl = std::move(candidateUrl);
-                    bestBitrate = bitrate;
-                    bestFmt = fmt;
-                } else if (fmt == bestFmt && bitrate > bestBitrate) {
-                    bestUrl = std::move(candidateUrl);
-                    bestBitrate = bitrate;
-                }
-            }
-        }
-
-        json_decref(root);
-        if (!bestUrl.empty()) {
-            outUrl = std::move(bestUrl);
-            outFormat = bestFmt;
+    for (const auto& profile : buildPlayerProfiles()) {
+        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, lastError)) {
             return true;
         }
-        lastError = "No verified audio stream found";
     }
 
     if (outError) *outError = lastError;
@@ -556,39 +598,54 @@ bool YtmApi::downloadTrack(Track& track,
                            std::function<void(size_t, size_t)> onProgress) {
     SdLibrary::ensureDirectories();
 
-    std::string url = track.streamUrl;
-    AudioFormat fmt = track.format;
-    double dur = track.durationSec;
-
-    if (url.empty() || !isAllowedAudioStreamUrl(url)) {
-        if (!resolveAudioStream(track.id, url, fmt, dur, outError)) {
-            return false;
-        }
-        track.streamUrl = url;
-        track.format = fmt;
-        if (dur > 0.0) track.durationSec = dur;
-    }
-
-    std::string ext = ".opus";
-    if (fmt == AudioFormat::Mp3) {
-        ext = ".mp3";
-    } else if (url.find("webm") != std::string::npos) {
-        ext = ".webm";
-    }
-    std::string destDir = savePermanent ? SdLibrary::kMusicDir : SdLibrary::kCacheDir;
-    std::string filename = savePermanent
-        ? SdLibrary::sanitizeFilename(track.artist + " - " + track.title)
-        : SdLibrary::sanitizeFilename(track.id);
-    std::string destPath = destDir + "/" + filename + ext;
-
-    if (!HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
-                                    cancelFlag, std::move(onProgress), outError)) {
+    if (!isValidVideoId(track.id)) {
+        if (outError) *outError = "Invalid videoId";
         return false;
     }
 
-    track.localPath = destPath;
-    track.cached = true;
-    return true;
+    std::string lastError = "Stream download failed";
+    for (const auto& profile : buildPlayerProfiles()) {
+        if (cancelFlag && cancelFlag->load()) {
+            if (outError) *outError = "Cancelled";
+            return false;
+        }
+
+        std::string url;
+        AudioFormat fmt = track.format;
+        double dur = track.durationSec;
+        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, lastError)) {
+            continue;
+        }
+
+        track.streamUrl = url;
+        track.format = fmt;
+        if (dur > 0.0) track.durationSec = dur;
+
+        std::string ext = ".opus";
+        if (fmt == AudioFormat::Mp3) {
+            ext = ".mp3";
+        } else if (url.find("webm") != std::string::npos) {
+            ext = ".webm";
+        }
+        std::string destDir = savePermanent ? SdLibrary::kMusicDir : SdLibrary::kCacheDir;
+        std::string filename = savePermanent
+            ? SdLibrary::sanitizeFilename(track.artist + " - " + track.title)
+            : SdLibrary::sanitizeFilename(track.id);
+        std::string destPath = destDir + "/" + filename + ext;
+
+        std::string dlErr;
+        if (HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
+                                       cancelFlag, onProgress, &dlErr, profile.userAgent)) {
+            track.localPath = destPath;
+            track.cached = true;
+            return true;
+        }
+        lastError = dlErr.empty() ? "Download failed" : dlErr;
+        if (cancelFlag && cancelFlag->load()) break;
+    }
+
+    if (outError) *outError = lastError;
+    return false;
 }
 
 std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {

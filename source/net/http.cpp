@@ -297,7 +297,8 @@ bool HttpClient::downloadToFile(const std::string& url,
                                 size_t maxBytes,
                                 std::atomic<bool>* cancelFlag,
                                 std::function<void(size_t, size_t)> onProgress,
-                                std::string* outError) {
+                                std::string* outError,
+                                const char* userAgent) {
     if (!g_initialized.load()) {
         if (outError) *outError = "HttpClient not initialized";
         return false;
@@ -326,6 +327,10 @@ bool HttpClient::downloadToFile(const std::string& url,
         remove(tmpPath.c_str());
         curl_easy_cleanup(curl);
         return false;
+    }
+
+    if (userAgent && userAgent[0] != '\0') {
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent);
     }
 
     FileDownloadCtx ctx;
