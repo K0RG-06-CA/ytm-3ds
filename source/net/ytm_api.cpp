@@ -174,12 +174,16 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
                 tr.source = TrackSource::YouTubeMusic;
                 tr.format = AudioFormat::Opus;
 
-                std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
-                                        SdLibrary::sanitizeFilename(videoId) + ".opus";
-                struct stat st {};
-                if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024) {
-                    tr.localPath = cachePath;
-                    tr.cached = true;
+                const std::string baseCache = std::string(SdLibrary::kCacheDir) + "/" +
+                                              SdLibrary::sanitizeFilename(videoId);
+                for (const char* ext : {".webm", ".opus"}) {
+                    std::string cachePath = baseCache + ext;
+                    struct stat st {};
+                    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024) {
+                        tr.localPath = cachePath;
+                        tr.cached = true;
+                        break;
+                    }
                 }
 
                 json_t* cols = json_object_get(renderer, "flexColumns");
@@ -535,7 +539,12 @@ bool YtmApi::downloadTrack(Track& track,
         if (dur > 0.0) track.durationSec = dur;
     }
 
-    std::string ext = (fmt == AudioFormat::Mp3) ? ".mp3" : ".opus";
+    std::string ext = ".opus";
+    if (fmt == AudioFormat::Mp3) {
+        ext = ".mp3";
+    } else if (url.find("webm") != std::string::npos) {
+        ext = ".webm";
+    }
     std::string destDir = savePermanent ? SdLibrary::kMusicDir : SdLibrary::kCacheDir;
     std::string filename = savePermanent
         ? SdLibrary::sanitizeFilename(track.artist + " - " + track.title)

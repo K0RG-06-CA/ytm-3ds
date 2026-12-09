@@ -1,4 +1,5 @@
 #include "audio/player.hpp"
+#include "audio/webm_opus.hpp"
 #include "storage/sd_library.hpp"
 
 #include <algorithm>
@@ -402,6 +403,7 @@ void AudioPlayer::decodeLoop() {
 
     mpg123_handle* mh = nullptr;
     OggOpusFile* of = nullptr;
+    WebmOpusDecoder webm;
     WavDecoder wav;
 
     int sampleRate = 48000;
@@ -433,13 +435,25 @@ void AudioPlayer::decodeLoop() {
             }
         }
     } else if (m_currentFormat == AudioFormat::Opus) {
-        int err = 0;
-        of = op_open_file(m_currentPath.c_str(), &err);
-        if (of) {
-            sampleRate = 48000;
-            ogg_int64_t tot = op_pcm_total(of, -1);
-            totalFrames = (tot > 0) ? static_cast<int64_t>(tot) : 0;
-            opened = true;
+        if (WebmOpusDecoder::isWebmFile(m_currentPath)) {
+            if (webm.open(m_currentPath)) {
+                sampleRate = webm.sampleRate();
+                totalFrames = webm.totalFrames();
+                opened = true;
+            }
+        } else {
+            int err = 0;
+            of = op_open_file(m_currentPath.c_str(), &err);
+            if (of) {
+                sampleRate = 48000;
+                ogg_int64_t tot = op_pcm_total(of, -1);
+                totalFrames = (tot > 0) ? static_cast<int64_t>(tot) : 0;
+                opened = true;
+            } else if (webm.open(m_currentPath)) {
+                sampleRate = webm.sampleRate();
+                totalFrames = webm.totalFrames();
+                opened = true;
+            }
         }
     } else if (m_currentFormat == AudioFormat::Wav) {
         if (wav.open(m_currentPath)) {
@@ -452,6 +466,7 @@ void AudioPlayer::decodeLoop() {
     if (!opened) {
         if (mh) { mpg123_close(mh); mpg123_delete(mh); }
         if (of) op_free(of);
+        webm.close();
         wav.close();
         m_playing.store(false);
         m_running.store(false);
@@ -500,6 +515,11 @@ void AudioPlayer::decodeLoop() {
                 if (op_pcm_seek(of, static_cast<ogg_int64_t>(target)) == 0) {
                     m_playedSamples.store(target);
                 }
+            } else if (webm.isOpen()) {
+                int64_t actual = target;
+                if (webm.seekFrames(target, &actual)) {
+                    m_playedSamples.store(actual);
+                }
             } else if (wav.fp) {
                 if (wav.seekFrames(target)) {
                     m_playedSamples.store(target);
@@ -544,6 +564,9 @@ void AudioPlayer::decodeLoop() {
             } else {
                 eof = true;
             }
+        } else if (webm.isOpen()) {
+            framesDecoded = webm.readStereoFrames(m_pcmBuf[curBuf], kBufferFrames);
+            if (framesDecoded == 0) eof = true;
         } else if (wav.fp) {
             framesDecoded = wav.readStereoFrames(m_pcmBuf[curBuf], kBufferFrames);
             if (framesDecoded == 0) eof = true;
@@ -575,6 +598,7 @@ void AudioPlayer::decodeLoop() {
 
     if (mh) { mpg123_close(mh); mpg123_delete(mh); }
     if (of) op_free(of);
+    webm.close();
     wav.close();
 
     bool naturalEnd = eof && !m_stopRequested.load();

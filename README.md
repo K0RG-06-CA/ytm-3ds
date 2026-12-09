@@ -20,14 +20,14 @@ A native YouTube Music and offline MP3 player for the Nintendo 3DS and 2DS (incl
   - Bottom screen (`320x240`): 6 touch tabs (`Queue`, `Home`, `Library`, `SD Card`, `Search`, `Settings`), scrollable track list, 3DS software keyboard (`swkbd`) search, and transport bar (`Prev`, `Play/Pause`, `Next`, `Pocket Sleep`).
   - Selectable wallpapers in `Settings -> Win Vista Wallpaper`: raytraced Aurora (default) plus two CC BY 4.0 Asadal backdrops (`Water Buds` and `Eco Park`). See [CREDITS.md](CREDITS.md) for asset licenses.
 - Online and offline audio:
-  - Streams and caches YouTube Music tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
-  - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), and `.wav` files directly from your SD card with matching `.lrc` lyrics offline.
+  - Streams, caches, and downloads (`X`) YouTube Music WebM/Opus tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
+  - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), `.webm` (`libopus`), and `.wav` files directly from your SD card with matching `.lrc` lyrics offline.
 
 ## Installation on 3DS / 2DS
 
 1. Download [ytm-3ds-sd.zip](https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds-sd.zip) and extract it to the root of your SD card (this creates `sdmc:/3ds/ytm-3ds/ytm-3ds.3dsx` and `ytm-3ds.smdh`).
    - Alternatively, in **FBI** on your 3DS/2DS, go to `Remote Install -> Manually Enter URL` and enter `https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds.3dsx`.
-2. *(Optional for offline music)* Copy `.mp3`, `.opus`, `.ogg`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
+2. *(Optional for offline music)* Copy `.mp3`, `.opus`, `.ogg`, `.webm`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
 3. *(Optional for Google playlists and Liked Songs)* Sign in to `music.youtube.com` on a PC or phone, export your cookies as Netscape `cookies.txt` (or paste your `Cookie:` header), and save to `sdmc:/3ds/ytm-3ds/cookies.txt`.
 4. Open **Homebrew Launcher** and start **YTM-3DS**.
 

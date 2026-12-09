@@ -1,4 +1,5 @@
 #include "storage/sd_library.hpp"
+#include "audio/webm_opus.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -106,7 +107,13 @@ void probeMp3Metadata(const std::string& path, Track& track) {
 void probeOpusMetadata(const std::string& path, Track& track) {
     int err = 0;
     OggOpusFile* of = op_open_file(path.c_str(), &err);
-    if (!of) return;
+    if (!of) {
+        double dur = 0.0;
+        if (WebmOpusDecoder::probeDurationSec(path, dur)) {
+            track.durationSec = dur;
+        }
+        return;
+    }
     ogg_int64_t total = op_pcm_total(of, -1);
     if (total > 0) {
         track.durationSec = static_cast<double>(total) / 48000.0;
@@ -181,7 +188,7 @@ AudioFormat SdLibrary::detectFormat(const std::string& path) {
     if (dot == std::string::npos) return AudioFormat::Unknown;
     std::string ext = toLower(path.substr(dot));
     if (ext == ".mp3") return AudioFormat::Mp3;
-    if (ext == ".opus" || ext == ".ogg") return AudioFormat::Opus;
+    if (ext == ".opus" || ext == ".ogg" || ext == ".webm") return AudioFormat::Opus;
     if (ext == ".wav") return AudioFormat::Wav;
     return AudioFormat::Unknown;
 }
