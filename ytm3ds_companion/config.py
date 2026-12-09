@@ -59,6 +59,7 @@ class AppConfig:
     include_cookies: bool = True
     last_3ds_ip: str = ""
     download_folder: str = ""
+    ui_theme: str = "win_vista"
     config_dir: Path = field(default_factory=default_config_dir)
 
     # -- paths ---------------------------------------------------------
@@ -98,6 +99,8 @@ class AppConfig:
             self.last_3ds_ip = data["last_3ds_ip"]
         if isinstance(data.get("download_folder"), str):
             self.download_folder = data["download_folder"]
+        if data.get("ui_theme") in ("win_vista", "metro"):
+            self.ui_theme = data["ui_theme"]
         return self
 
     def save(self) -> Path:
@@ -112,6 +115,7 @@ class AppConfig:
             "include_cookies": self.include_cookies,
             "last_3ds_ip": self.last_3ds_ip,
             "download_folder": self.download_folder,
+            "ui_theme": self.ui_theme,
         }
         path = self.config_path
         tmp = path.with_suffix(".tmp")

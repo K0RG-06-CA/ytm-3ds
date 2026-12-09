@@ -1,4 +1,4 @@
-"""Desktop app shell — 3 tabs, Metro-clean (Phase 1).
+"""Desktop app shell — 3 tabs with Win Vista (Frutiger Aero) + Metro themes.
 
 Tabs: **Stream Proxy** · **Connect 3DS** · **SD Sync & Player**.
 
@@ -16,6 +16,7 @@ Run from source::
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -29,6 +30,13 @@ from .network import detect_lan_ip
 from .player import PreviewPlayer, PlayerUnavailableError, list_audio_files
 from .proxy import StreamProxy, get_yt_dlp_version, update_yt_dlp
 from .theme import COLORS, FONTS, SIZES, apply_theme
+from .theme.assets import (
+    ICON_NAMES,
+    app_icon_ico_path,
+    app_icon_png_path,
+    background_path,
+    icon_png_path,
+)
 
 
 def _format_time(seconds: float) -> str:
@@ -53,7 +61,11 @@ class CompanionApp(tk.Tk):
         self.minsize(*SIZES["window_min"])
         self.geometry(f"{SIZES['window_default'][0]}x{SIZES['window_default'][1]}")
 
-        apply_theme(self)
+        apply_theme(self, config.ui_theme)
+        self._icons: dict[str, tk.PhotoImage] = {}
+        self._app_icon_img: tk.PhotoImage | None = None
+        self._aurora_img: tk.PhotoImage | None = None
+        self._load_assets()
 
         self._events: queue.SimpleQueue = queue.SimpleQueue()
         self._lan_ip = detect_lan_ip()
@@ -109,27 +121,139 @@ class CompanionApp(tk.Tk):
         self.after(250, self._poll_player)
 
     # ------------------------------------------------------------------
+    # Assets & theme switching
+    # ------------------------------------------------------------------
+
+    def _load_assets(self) -> None:
+        png_icon = app_icon_png_path()
+        if png_icon is not None:
+            try:
+                self._app_icon_img = tk.PhotoImage(file=str(png_icon))
+                self.iconphoto(True, self._app_icon_img)
+            except tk.TclError:
+                self._app_icon_img = None
+        if sys.platform == "win32":
+            ico_icon = app_icon_ico_path()
+            if ico_icon is not None:
+                try:
+                    self.iconbitmap(default=str(ico_icon))
+                except tk.TclError:
+                    pass
+        aurora = background_path("aurora_header")
+        if aurora is not None and aurora.suffix.lower() == ".png":
+            try:
+                self._aurora_img = tk.PhotoImage(file=str(aurora))
+            except tk.TclError:
+                self._aurora_img = None
+        for name in ICON_NAMES:
+            path = icon_png_path(name)
+            if path is not None:
+                try:
+                    self._icons[name] = tk.PhotoImage(file=str(path))
+                except tk.TclError:
+                    pass
+
+    def _theme_button_label(self) -> str:
+        return "Theme: Win Vista" if self.config.ui_theme == "win_vista" else "Theme: Metro"
+
+    def _toggle_theme(self) -> None:
+        self.config.ui_theme = (
+            "metro" if self.config.ui_theme == "win_vista" else "win_vista"
+        )
+        try:
+            self.config.save()
+        except OSError:
+            pass
+        apply_theme(self, self.config.ui_theme)
+        self._log_text.configure(bg=COLORS["log_bg"], fg=COLORS["fg"])
+        self._track_list.configure(
+            bg=COLORS["panel_bg"],
+            fg=COLORS["fg"],
+            selectbackground=COLORS["accent"],
+            selectforeground="#FFFFFF",
+        )
+        self._theme_btn.configure(text=self._theme_button_label())
+        self._redraw_header()
+
+    def _redraw_header(self, _event: tk.Event | None = None) -> None:
+        canvas = self._header_canvas
+        width = max(canvas.winfo_width(), SIZES["window_min"][0])
+        height = SIZES["header_height"]
+        canvas.delete("all")
+        canvas.configure(bg=COLORS["header_bg"])
+
+        is_vista = self.config.ui_theme == "win_vista"
+        if is_vista and self._aurora_img is not None:
+            canvas.create_image(0, 0, anchor="nw", image=self._aurora_img)
+            canvas.create_line(0, height - 2, width, height - 2, fill=COLORS["glass_highlight"])
+            canvas.create_line(0, height - 1, width, height - 1, fill=COLORS["border"])
+        else:
+            canvas.create_rectangle(0, 0, width, height, fill=COLORS["header_bg"], outline="")
+            canvas.create_line(0, height - 1, width, height - 1, fill=COLORS["accent"], width=2)
+
+        text_x = 18
+        if self._app_icon_img is not None:
+            canvas.create_image(16, height // 2, anchor="w", image=self._app_icon_img)
+            text_x = 76
+
+        if is_vista:
+            canvas.create_text(
+                text_x + 1, 27, anchor="w", text="YTM-3DS Companion",
+                fill="#06223C", font=FONTS["title"],
+            )
+        canvas.create_text(
+            text_x, 26, anchor="w", text="YTM-3DS Companion",
+            fill=COLORS["header_fg"], font=FONTS["title"],
+        )
+        canvas.create_text(
+            text_x, 52, anchor="w",
+            text="Stream Proxy · Connect 3DS · Offline SD Sync & Player",
+            fill=COLORS["header_sub_fg"], font=FONTS["small"],
+        )
+        canvas.create_window(
+            width - 16, height // 2, anchor="e", window=self._theme_btn
+        )
+
+    # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        header = ttk.Frame(self, padding=(SIZES["pad"], SIZES["pad_small"]))
-        header.pack(fill="x")
-        ttk.Label(header, text="YTM-3DS Companion", style="Title.TLabel").pack(side="left")
-        ttk.Label(
-            header, text="Stream · Connect · SD Sync", style="Muted.TLabel"
-        ).pack(side="left", padx=(10, 0))
+        self._header_canvas = tk.Canvas(
+            self,
+            height=SIZES["header_height"],
+            highlightthickness=0,
+            bd=0,
+            bg=COLORS["header_bg"],
+        )
+        self._header_canvas.pack(fill="x")
+        self._theme_btn = ttk.Button(
+            self._header_canvas,
+            text=self._theme_button_label(),
+            command=self._toggle_theme,
+        )
+        self._header_canvas.bind("<Configure>", self._redraw_header)
+        self._redraw_header()
 
         notebook = ttk.Notebook(self)
         notebook.pack(fill="both", expand=True, padx=SIZES["pad"],
-                      pady=(0, SIZES["pad"]))
+                      pady=(SIZES["pad_small"], SIZES["pad"]))
 
         proxy_tab = ttk.Frame(notebook, padding=SIZES["pad"])
         connect_tab = ttk.Frame(notebook, padding=SIZES["pad"])
         sync_tab = ttk.Frame(notebook, padding=SIZES["pad"])
-        notebook.add(proxy_tab, text="Stream Proxy")
-        notebook.add(connect_tab, text="Connect 3DS")
-        notebook.add(sync_tab, text="SD Sync & Player")
+        notebook.add(
+            proxy_tab, text=" Stream Proxy",
+            image=self._icons.get("proxy", ""), compound="left",
+        )
+        notebook.add(
+            connect_tab, text=" Connect 3DS",
+            image=self._icons.get("connect", ""), compound="left",
+        )
+        notebook.add(
+            sync_tab, text=" SD Sync & Player",
+            image=self._icons.get("sync", ""), compound="left",
+        )
 
         self._build_proxy_tab(proxy_tab)
         self._build_connect_tab(connect_tab)
@@ -245,8 +369,11 @@ class CompanionApp(tk.Tk):
         row.pack(fill="x", pady=(0, SIZES["pad_small"]))
         ttk.Label(row, text="YouTube Music URL").pack(side="left")
         ttk.Entry(row, textvariable=self.url_var).pack(side="left", fill="x", expand=True, padx=8)
-        ttk.Button(row, text="Download", style="Accent.TButton",
-                   command=self._start_download).pack(side="left")
+        ttk.Button(
+            row, text=" Download", style="Accent.TButton",
+            image=self._icons.get("download", ""), compound="left",
+            command=self._start_download,
+        ).pack(side="left")
 
         folder_row = ttk.Frame(tab)
         folder_row.pack(fill="x", pady=(0, SIZES["pad_small"]))
@@ -261,6 +388,7 @@ class CompanionApp(tk.Tk):
         self._track_list = tk.Listbox(
             tab, height=SIZES["track_list_height"],
             bg=COLORS["panel_bg"], fg=COLORS["fg"],
+            selectbackground=COLORS["accent"], selectforeground="#FFFFFF",
             relief="solid", borderwidth=1, activestyle="none",
         )
         self._track_list.pack(fill="x", pady=(SIZES["pad_small"], SIZES["pad_small"]))
@@ -268,10 +396,17 @@ class CompanionApp(tk.Tk):
 
         controls = ttk.Frame(tab)
         controls.pack(fill="x", pady=(0, SIZES["pad_small"]))
-        self._play_btn = ttk.Button(controls, text="Play", width=10,
-                                    command=self._toggle_play)
+        self._play_btn = ttk.Button(
+            controls, text=" Play", width=11,
+            image=self._icons.get("play", ""), compound="left",
+            command=self._toggle_play,
+        )
         self._play_btn.pack(side="left")
-        ttk.Button(controls, text="Stop", width=10, command=self._stop_player).pack(side="left", padx=6)
+        ttk.Button(
+            controls, text=" Stop", width=11,
+            image=self._icons.get("stop", ""), compound="left",
+            command=self._stop_player,
+        ).pack(side="left", padx=6)
         ttk.Label(controls, text="Seek").pack(side="left", padx=(10, 4))
         seek = ttk.Scale(controls, from_=0, to=1000, variable=self.seek_var,
                          command=self._on_seek)
@@ -461,10 +596,16 @@ class CompanionApp(tk.Tk):
             return
         self._play_index(selection[0])
 
+    def _set_play_btn(self, playing: bool) -> None:
+        self._play_btn.configure(
+            text=" Pause" if playing else " Play",
+            image=self._icons.get("pause" if playing else "play", ""),
+        )
+
     def _play_index(self, index: int) -> None:
         try:
             self.player.play(index)
-            self._play_btn.configure(text="Pause")
+            self._set_play_btn(True)
             self.player_status_var.set(f"playing: {self.player.current}")
         except PlayerUnavailableError as exc:
             self.player_status_var.set(str(exc))
@@ -474,12 +615,12 @@ class CompanionApp(tk.Tk):
     def _toggle_play(self) -> None:
         if self.player.is_playing:
             self.player.pause()
-            self._play_btn.configure(text="Play")
+            self._set_play_btn(False)
             return
         if self.player.current is not None and self.player.position() > 0:
             try:
                 self.player.play()
-                self._play_btn.configure(text="Pause")
+                self._set_play_btn(True)
             except PlayerUnavailableError as exc:
                 self.player_status_var.set(str(exc))
             return
@@ -491,7 +632,7 @@ class CompanionApp(tk.Tk):
 
     def _stop_player(self) -> None:
         self.player.stop()
-        self._play_btn.configure(text="Play")
+        self._set_play_btn(False)
         self.seek_var.set(0.0)
         self.time_var.set("0:00 / –:––")
 

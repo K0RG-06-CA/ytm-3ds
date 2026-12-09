@@ -7,7 +7,12 @@ from unittest import mock
 from urllib.parse import parse_qs
 
 from ytm3ds_companion.config import AppConfig, default_config_dir, load_config
-from ytm3ds_companion.connect3ds import build_login_body, normalize_proxy_url, send_connect
+from ytm3ds_companion.connect3ds import (
+    _summarize_reply,
+    build_login_body,
+    normalize_proxy_url,
+    send_connect,
+)
 from ytm3ds_companion.cookies import (
     MAX_COOKIE_HEADER_BYTES,
     Cookie,
@@ -15,16 +20,25 @@ from ytm3ds_companion.cookies import (
     load_cookies_txt,
     parse_cookies_txt,
 )
+from ytm3ds_companion.theme.assets import (
+    ICON_NAMES,
+    app_icon_ico_path,
+    app_icon_png_path,
+    background_path,
+    icon_png_path,
+)
 
 
 class ConfigTest(unittest.TestCase):
     def test_roundtrip_persists_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = AppConfig(config_dir=Path(tmp))
+            self.assertEqual(cfg.ui_theme, "win_vista")
             cfg.port = 9001
             cfg.last_3ds_ip = "192.168.1.42"
             cfg.cookie_source = "Chrome"
             cfg.download_folder = "D:/music"
+            cfg.ui_theme = "metro"
             token = cfg.proxy_token
             cfg.save()
             loaded = load_config(Path(tmp))
@@ -33,6 +47,7 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(loaded.last_3ds_ip, "192.168.1.42")
             self.assertEqual(loaded.cookie_source, "Chrome")
             self.assertEqual(loaded.download_folder, "D:/music")
+            self.assertEqual(loaded.ui_theme, "metro")
             self.assertEqual(loaded.cache_dir, Path(tmp) / "cache")
 
     def test_token_generated_and_regenerated(self):
@@ -119,6 +134,14 @@ class ConnectTest(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("6 digits", result.message)
 
+    def test_summarize_reply_strips_html(self):
+        err_html = '<!doctype html><html><body><div class="err">Wrong PIN (3 left)</div></body></html>'
+        self.assertEqual(_summarize_reply(err_html), "Wrong PIN (3 left)")
+        ok_html = "<!doctype html><html><head><style>body{color:red}</style></head><body><h2>Connected!</h2><p>Saved settings.</p></body></html>"
+        self.assertEqual(_summarize_reply(ok_html), "Saved settings.")
+        generic_html = "<html><head><style>x{}</style></head><body><div>All done</div></body></html>"
+        self.assertEqual(_summarize_reply(generic_html), "All done")
+
     def test_wire_format_host_header_and_statuses(self):
         captured = {}
 
@@ -170,6 +193,15 @@ class ConnectTest(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+
+class ThemeAssetsTest(unittest.TestCase):
+    def test_frutiger_aero_assets_present(self):
+        self.assertIsNotNone(app_icon_png_path())
+        self.assertIsNotNone(app_icon_ico_path())
+        self.assertIsNotNone(background_path("aurora_header"))
+        for name in ICON_NAMES:
+            self.assertIsNotNone(icon_png_path(name), f"missing {name}.png")
 
 
 if __name__ == "__main__":

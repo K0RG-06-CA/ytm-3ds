@@ -100,10 +100,29 @@ def send_connect(
     except (OSError, socket.timeout, http.client.HTTPException) as exc:
         return ConnectResult(False, None, f"could not reach 3DS at {ip}: {exc}")
 
+    clean = _summarize_reply(raw)
     if status == 200:
-        return ConnectResult(True, 200, raw or "connected")
+        return ConnectResult(True, 200, clean or "Connected! Saved on 3DS.")
     if status == 403:
-        return ConnectResult(False, 403, raw or "wrong PIN (403)")
+        return ConnectResult(False, 403, clean or "wrong PIN (403)")
     if status == 400:
-        return ConnectResult(False, 400, raw or "bad request (400) — check IP/PIN fields")
-    return ConnectResult(False, status, raw or f"unexpected reply ({status})")
+        return ConnectResult(False, 400, clean or "bad request (400) — check IP/PIN fields")
+    return ConnectResult(False, status, clean or f"unexpected reply ({status})")
+
+
+def _summarize_reply(raw: str) -> str:
+    """Turn an HTML page returned by the 3DS portal into a clean one-line message."""
+    if not raw:
+        return ""
+    if "<" not in raw:
+        return raw[:140]
+    err_match = re.search(r"<div class=['\"]err['\"]>(.*?)</div>", raw, re.I | re.S)
+    if err_match:
+        text = re.sub(r"<[^>]+>", " ", err_match.group(1))
+        return " ".join(text.split())[:140]
+    p_match = re.search(r"<p>(.*?)</p>", raw, re.I | re.S)
+    if p_match:
+        text = re.sub(r"<[^>]+>", " ", p_match.group(1))
+        return " ".join(text.split())[:140]
+    text = re.sub(r"<style.*?</style>|<script.*?</script>|<[^>]+>", " ", raw, flags=re.I | re.S)
+    return " ".join(text.split())[:140]
