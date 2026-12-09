@@ -526,6 +526,7 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
     snprintf(batBuf, sizeof(batBuf), "%d%%%s", batPct, state.charging ? "+" : "");
 
     if (state.wifiConnected && !state.settings.offlineOnly) {
+        C2D_DrawCircleSolid(281.0f, 12.0f, 0.29f, 9.0f, C2D_Color32(0x0A, 0x24, 0x42, 0x78));
         drawAeroSprite(aero_ico_wifi_idx, 274.0f, 5.0f, 0.30f, 14.0f, 14.0f);
         if (!state.settings.proxyUrl.empty()) {
             drawTextGlass(224.0f, 6.0f, FONT_MICRO, "PROXY");
@@ -540,9 +541,11 @@ void Renderer::renderTopScreenAero(const RenderState& state) {
                               static_cast<float>(batPct) / 100.0f);
     drawTextGlassRight(395.0f, 5.0f, FONT_CAPTION, batBuf);
 
-    // 2. Translucent Aero Glass Main Stage Card (384x180 + drop shadow + high-readability frost backing)
+    // 2. Translucent Aero Glass Main Stage Card (384x180 + drop shadow + balanced frost + DWM specular rim)
     drawAeroSprite(aero_top_glass_card_shadow_idx, 6.0f, 27.0f, 0.22f, 392.0f, 186.0f);
     C2D_DrawRectSolid(14.0f, 31.0f, 0.23f, 372.0f, 174.0f, AERO_FROST_BACKING);
+    C2D_DrawRectSolid(14.0f, 31.0f, 0.24f, 372.0f, 1.5f, AERO_GLASS_RIM);
+    C2D_DrawRectSolid(14.0f, 204.0f, 0.24f, 372.0f, 1.0f, AERO_GLASS_BORDER);
 
     if (!state.hasTrack || !state.currentTrack) {
         // Ready / Welcome State inside Aero Glass Frame
@@ -751,9 +754,11 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         }
     }
 
-    // 2. Frosted-White Content Pane (314x164 with drop shadow + high-readability frost backing)
+    // 2. Frosted-White Content Pane (314x164 with drop shadow + balanced frost + DWM specular rim)
     drawAeroSprite(aero_bot_list_pane_shadow_idx, 3.0f, 32.0f, 0.20f, 314.0f, 164.0f);
     C2D_DrawRectSolid(8.0f, 36.0f, 0.22f, 304.0f, 154.0f, AERO_FROST_BACKING);
+    C2D_DrawRectSolid(8.0f, 36.0f, 0.23f, 304.0f, 1.5f, AERO_GLASS_RIM);
+    C2D_DrawRectSolid(8.0f, 189.0f, 0.23f, 304.0f, 1.0f, AERO_GLASS_BORDER);
 
     int safeScroll = std::max(0, state.scrollOffset);
     int totalItems = 0;
@@ -956,6 +961,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
         int maxOff = std::max(1, totalItems - visRows);
         float travel = std::max(0.0f, (scrollTrackH - 4.0f) - thumbH);
         float thumbY = scrollTrackY + 2.0f + (static_cast<float>(std::min(safeScroll, maxOff)) / static_cast<float>(maxOff)) * travel;
+        C2D_DrawRectSolid(295.0f, thumbY, 0.33f, 14.0f, thumbH, C2D_Color32(0x0C, 0x5A, 0xA6, 0x58));
         drawAeroSprite(aero_aero_scrollbar_thumb_idx, 296.0f, thumbY, 0.34f, 12.0f, thumbH);
     }
 

@@ -32,7 +32,9 @@ constexpr u32 AERO_TEXT_SHADOW   = C2D_Color32(0x00, 0x0C, 0x1A, 0xF0); // Stron
 constexpr u32 AERO_ACCENT_BLUE   = C2D_Color32(0x06, 0x40, 0x7A, 0xFF); // Active playing track
 constexpr u32 AERO_ACCENT_GREEN  = C2D_Color32(0x08, 0x74, 0x20, 0xFF); // Green ON state
 constexpr u32 AERO_ROW_DIVIDER   = C2D_Color32(0x7D, 0xA2, 0xCE, 0x55); // Subtle row hairline
-constexpr u32 AERO_FROST_BACKING = C2D_Color32(0xF4, 0xFA, 0xFF, 0xA8); // Luminous translucent Vista frost
+constexpr u32 AERO_FROST_BACKING = C2D_Color32(0xF4, 0xFA, 0xFF, 0xC4); // Balanced translucent Vista frost
+constexpr u32 AERO_GLASS_RIM     = C2D_Color32(0xFF, 0xFF, 0xFF, 0xC8); // Luminous DWM glass inner top highlight
+constexpr u32 AERO_GLASS_BORDER  = C2D_Color32(0x52, 0x8A, 0xBF, 0xAA); // Crisp Vista glass bevel border
 
 // Metro accent presets (default: YouTube Music Red)
 constexpr u32 ACCENT_YTM_RED     = C2D_Color32(0xFF, 0x00, 0x33, 0xFF);
