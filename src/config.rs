@@ -114,9 +114,13 @@ impl AppConfig {
         };
         let data: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
-            Err(_) => return self,
+            Err(_) => {
+                self.backup_corrupt_config();
+                return self;
+            }
         };
         let Some(obj) = data.as_object() else {
+            self.backup_corrupt_config();
             return self;
         };
         if let Some(p) = obj.get("port").and_then(|v| v.as_u64()) {
@@ -158,6 +162,19 @@ impl AppConfig {
         self
     }
 
+    /// Move an unparseable config aside (timestamped) so a later save
+    /// never silently destroys the only copy of a token-bearing file.
+    fn backup_corrupt_config(&self) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let backup = self
+            .config_dir
+            .join(format!("config.json.corrupt-{stamp}"));
+        let _ = fs::rename(self.config_path(), backup);
+    }
+
     pub fn save(&self) -> io::Result<PathBuf> {
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(self.cache_dir())?;
@@ -186,7 +203,10 @@ impl AppConfig {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+                if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
             }
             if let Err(e) = file.write_all(format!("{payload}\n").as_bytes()) {
                 let _ = fs::remove_file(&tmp);

@@ -87,7 +87,7 @@ pub const WIN_VISTA: ThemePalette = ThemePalette {
     primary_hover: Color32::from_rgb(9, 92, 163),
     accent: Color32::from_rgb(56, 158, 226),
     text: Color32::from_rgb(14, 36, 56),
-    muted_text: Color32::from_rgb(61, 90, 117),
+    muted_text: Color32::from_rgb(46, 72, 98),
     border: Color32::from_rgb(138, 175, 212),
     glass_highlight: Color32::from_rgb(234, 246, 255),
     header_bg: Color32::from_rgb(11, 79, 138),
@@ -112,7 +112,7 @@ pub const METRO: ThemePalette = ThemePalette {
     primary_hover: Color32::from_rgb(21, 138, 196),
     accent: Color32::from_rgb(27, 161, 226),
     text: Color32::from_rgb(242, 242, 242),
-    muted_text: Color32::from_rgb(170, 170, 170),
+    muted_text: Color32::from_rgb(188, 188, 188),
     border: Color32::from_rgb(68, 68, 68),
     glass_highlight: Color32::from_rgb(56, 56, 56),
     header_bg: Color32::from_rgb(18, 18, 18),
@@ -163,8 +163,14 @@ pub fn apply_visuals(ctx: &egui::Context, theme_name: &str) -> &'static ThemePal
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.noninteractive.rounding = rounding;
 
-    visuals.widgets.inactive.bg_fill = p.tab_inactive_bg;
+    visuals.widgets.inactive.bg_fill = if p.is_dark {
+        // Slider groove + inactive controls must separate from dark cards.
+        Color32::from_rgb(64, 64, 64)
+    } else {
+        p.tab_inactive_bg
+    };
     visuals.widgets.inactive.weak_bg_fill = p.tab_inactive_bg;
+    visuals.window_rounding = rounding;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
     visuals.widgets.inactive.rounding = rounding;
@@ -317,16 +323,32 @@ pub fn show_header_banner(ui: &mut egui::Ui, p: &ThemePalette) -> bool {
     );
     Image::new(APP_ICON_IMAGE).paint_at(ui, icon_rect);
 
-    // Title & subtitle with subtle Vista drop shadow
+    // Title & subtitle. Vista aurora is bright at the top, so Vista uses
+    // dark navy text with a light halo shadow (Metro keeps light-on-dark).
     let text_x = rect.min.x + 74.0;
     let title_pos = Pos2::new(text_x, rect.min.y + 15.0);
+    let (title_color, sub_color) = if is_vista {
+        (
+            Color32::from_rgb(8, 32, 56),
+            Color32::from_rgb(20, 58, 96),
+        )
+    } else {
+        (p.header_fg, p.header_sub_fg)
+    };
     if is_vista {
         painter.text(
             title_pos + Vec2::new(1.0, 1.5),
             egui::Align2::LEFT_TOP,
             "YTM-3DS Companion",
             FontId::proportional(FONT_SIZE_TITLE),
-            Color32::from_rgba_unmultiplied(4, 24, 48, 200),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 170),
+        );
+        painter.text(
+            Pos2::new(text_x, rect.min.y + 44.0) + Vec2::new(1.0, 1.0),
+            egui::Align2::LEFT_TOP,
+            "Stream Proxy · Connect 3DS · Offline SD Sync & Player",
+            FontId::proportional(12.5),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
         );
     }
     painter.text(
@@ -334,14 +356,14 @@ pub fn show_header_banner(ui: &mut egui::Ui, p: &ThemePalette) -> bool {
         egui::Align2::LEFT_TOP,
         "YTM-3DS Companion",
         FontId::proportional(FONT_SIZE_TITLE),
-        p.header_fg,
+        title_color,
     );
     painter.text(
         Pos2::new(text_x, rect.min.y + 44.0),
         egui::Align2::LEFT_TOP,
         "Stream Proxy · Connect 3DS · Offline SD Sync & Player",
         FontId::proportional(12.5),
-        p.header_sub_fg,
+        sub_color,
     );
 
     // Right-aligned live Theme toggle button

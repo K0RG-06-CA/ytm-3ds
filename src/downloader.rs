@@ -56,7 +56,9 @@ pub fn sanitize_filename_capped(title: &str, max_chars: usize) -> String {
     let (stem_part, ext_part): (&str, String) = match raw.rfind('.') {
         Some(i) if i > 0 && i < raw.len() - 1 => {
             let ext = &raw[i + 1..];
-            if ext.len() <= 5 && !ext.contains(char::is_whitespace) && !ext.contains('/') {
+            // Extension must be plain [a-z0-9] (no separators, ADS colon,
+            // wildcards, or controls) or it is dropped entirely.
+            if ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric()) {
                 (&raw[..i], raw[i..].to_lowercase())
             } else {
                 (raw, String::new())
@@ -196,10 +198,13 @@ fn check_downloaded_file(path: &Path) -> Result<(), String> {
     if size > MAX_STREAM_BYTES {
         return Err(format!("oversized ({size} bytes, over 64 MB cap)"));
     }
-    let mut head = [0u8; 12];
+    let mut head = Vec::new();
     let mut f = fs::File::open(path).map_err(|e| format!("cannot read: {e}"))?;
-    let n = f.read(&mut head).map_err(|e| format!("cannot read: {e}"))?;
-    sniff_audio_kind(&head[..n])
+    f.by_ref()
+        .take(12)
+        .read_to_end(&mut head)
+        .map_err(|e| format!("cannot read: {e}"))?;
+    sniff_audio_kind(&head)
         .map(|_| ())
         .ok_or_else(|| "unsupported audio container".to_string())
 }
@@ -217,9 +222,21 @@ pub fn download_tracks(
     let url = validate_download_url(url)?;
     fs::create_dir_all(folder)
         .map_err(|e| DownloadError(format!("could not create {}: {e}", folder.display())))?;
-    let before: Vec<(PathBuf, u64, std::time::SystemTime)> = snapshot(folder);
+    // Download into an isolated staging subdir so pre-existing user files
+    // in `folder` are never touched; validated outputs are moved over.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = folder.join(format!(
+        ".ytm-staging-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&staging).map_err(|e| {
+        DownloadError(format!("could not create staging dir {}: {e}", staging.display()))
+    })?;
 
-    let template = folder
+    let template = staging
         .join("%(title)s.%(ext)s")
         .to_string_lossy()
         .to_string();
@@ -239,14 +256,20 @@ pub fn download_tracks(
     }
     cmd.arg("--").arg(&url);
     log(&format!("downloading: {url}"));
-    let out = run_with_timeout(&mut cmd, Duration::from_secs(3600), Some(cancel))
+    let run_result = run_with_timeout(&mut cmd, Duration::from_secs(3600), Some(cancel))
         .map_err(|e| match e {
             ProxyError::Extract(m) if m == "cancelled" => {
                 DownloadError("download cancelled".into())
             }
             other => DownloadError(other.to_string()),
-        })?;
+        });
+    if let Err(e) = run_result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let out = run_result.expect("checked above");
     if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = fs::remove_dir_all(&staging);
         return Err(DownloadError("download cancelled".into()));
     }
     if !out.status.success() {
@@ -255,81 +278,67 @@ pub fn download_tracks(
         let tail = combined
             .lines().rfind(|l| !l.trim().is_empty())
             .unwrap_or("unknown error");
-        // A partly failed playlist may still have produced valid files;
-        // fall through and report them instead of discarding success.
-        if list_existing(folder)
+        // A partly failed playlist may still have produced valid files
+        // in staging; fall through and report them.
+        if list_existing(&staging)
             .iter()
-            .any(|p| is_new_or_changed(p, &before) && has_audio_suffix(p))
+            .any(|p| has_audio_suffix(p))
         {
             log(&format!("download finished with errors: {tail}"));
         } else {
+            let _ = fs::remove_dir_all(&staging);
             return Err(DownloadError(format!("download failed: {tail}")));
         }
     }
 
     let mut downloaded = Vec::new();
     let mut skipped = 0usize;
-    for path in list_existing(folder) {
-        if !is_new_or_changed(&path, &before) {
-            continue;
-        }
+    for path in list_existing(&staging) {
         if !has_audio_suffix(&path) {
             continue;
         }
         if let Err(reason) = check_downloaded_file(&path) {
             log(&format!(
                 "skipping invalid file ({reason}): {}",
-                path.display()
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
             ));
             let _ = fs::remove_file(&path);
             skipped += 1;
             continue;
         }
-        let mut final_path = unique_path(&sanitize_path(&path));
-        if final_path != path {
-            if let Err(e) = fs::rename(&path, &final_path) {
-                log(&format!("could not sanitize {}: {e}", path.display()));
-                final_path = path.clone();
+        let file_name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let wanted = folder.join(sanitize_filename(&format!("{file_name}.{ext}")));
+        let final_path = unique_path(&wanted);
+        match fs::rename(&path, &final_path) {
+            Ok(()) => {
+                log(&format!("saved: {}", final_path.display()));
+                downloaded.push(final_path);
+            }
+            Err(e) => {
+                log(&format!(
+                    "could not move downloaded file {} into {}: {e}",
+                    path.display(),
+                    folder.display()
+                ));
+                skipped += 1;
             }
         }
-        log(&format!("saved: {}", final_path.display()));
-        downloaded.push(final_path);
     }
+    let _ = fs::remove_dir_all(&staging);
     downloaded.sort();
     if downloaded.is_empty() {
         return Err(DownloadError(format!(
-            "yt-dlp finished but no valid new audio files appeared in the folder ({skipped} invalid/oversized skipped)"
+            "yt-dlp finished but no valid new audio files appeared ({skipped} invalid/oversized skipped)"
         )));
     }
     Ok(downloaded)
-}
-
-fn snapshot(folder: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
-    let mut out = Vec::new();
-    for p in list_existing(folder) {
-        if let Ok(m) = fs::metadata(&p) {
-            let modified = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            out.push((p, m.len(), modified));
-        }
-    }
-    out
-}
-
-fn is_new_or_changed(
-    path: &Path,
-    before: &[(PathBuf, u64, std::time::SystemTime)],
-) -> bool {
-    let prior = before.iter().find(|(b, _, _)| same_path(b, path));
-    match prior {
-        None => true,
-        Some((_, size, modified)) => match fs::metadata(path) {
-            Ok(m) => {
-                m.len() != *size
-                    || m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH) != *modified
-            }
-            Err(_) => false,
-        },
-    }
 }
 
 fn list_existing(folder: &Path) -> Vec<PathBuf> {
@@ -344,13 +353,6 @@ fn list_existing(folder: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
-    }
 }
 
 #[cfg(test)]

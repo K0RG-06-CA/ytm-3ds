@@ -136,13 +136,14 @@ pub fn validate_audio_file(path: &Path) -> Result<&'static str, ProxyError> {
             path.display()
         )));
     }
-    let mut head = [0u8; 12];
     let mut f = fs::File::open(path)
         .map_err(|e| ProxyError::Extract(format!("cannot read {}: {e}", path.display())))?;
-    let n = f
-        .read(&mut head)
+    let mut head = Vec::new();
+    f.by_ref()
+        .take(12)
+        .read_to_end(&mut head)
         .map_err(|e| ProxyError::Extract(format!("cannot read {}: {e}", path.display())))?;
-    sniff_audio_kind(&head[..n]).ok_or_else(|| {
+    sniff_audio_kind(&head).ok_or_else(|| {
         ProxyError::Unsupported(format!(
             "unsupported audio container in {} (expected WebM/Ogg/MP3/WAV; raw M4A/AAC not allowed)",
             path.display()
@@ -196,9 +197,9 @@ pub fn ytdlp_command() -> Vec<String> {
 }
 
 pub fn yt_dlp_available() -> bool {
-    Command::new("yt-dlp")
-        .arg("--version")
-        .output()
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--version");
+    run_with_timeout(&mut cmd, Duration::from_secs(10), None)
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -250,13 +251,19 @@ pub fn update_yt_dlp(cancel: Option<&AtomicBool>) -> String {
     }
 }
 
+/// Retained output cap per stream (tail kept; excess drained+discarded so
+/// a verbose child can never deadlock on a full OS pipe buffer).
+const IO_CAPTURE_CAP: usize = 1024 * 1024;
+
 /// Run a command with a hard deadline; kill the child on expiry or cancel.
+/// Both output streams are drained concurrently into capped buffers.
 pub(crate) fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<std::process::Output, ProxyError> {
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -267,23 +274,66 @@ pub(crate) fn run_with_timeout(
             ProxyError::Extract(format!("could not run yt-dlp ({e})"))
         }
     })?;
+    fn drain<R: Read + Send + 'static>(
+        mut pipe: R,
+        tx: std::sync::mpsc::Sender<(bool, Vec<u8>)>,
+        is_stdout: bool,
+    ) {
+        std::thread::spawn(move || {
+            let mut buf: Vec<u8> = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.len() > 2 * IO_CAPTURE_CAP {
+                            let drop_n = buf.len() - IO_CAPTURE_CAP;
+                            buf.drain(..drop_n); // keep the tail
+                        }
+                    }
+                }
+            }
+            if buf.len() > IO_CAPTURE_CAP {
+                let excess = buf.len() - IO_CAPTURE_CAP;
+                buf.drain(..excess);
+            }
+            let _ = tx.send((is_stdout, buf));
+        });
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    if let Some(out) = child.stdout.take() {
+        drain(out, tx.clone(), true);
+    }
+    if let Some(err) = child.stderr.take() {
+        drain(err, tx.clone(), false);
+    }
+    drop(tx);
     let start = Instant::now();
+    let mut kill_reason: Option<String> = None;
+    let status: std::process::ExitStatus;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(s)) => {
+                status = s;
+                break;
+            }
             Ok(None) => {
                 if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    kill_reason = Some("cancelled".into());
                     let _ = child.kill();
-                    let _ = child.wait_with_output();
-                    return Err(ProxyError::Extract("cancelled".into()));
+                    status = child.wait().map_err(|e| {
+                        ProxyError::Extract(format!("yt-dlp wait failed: {e}"))
+                    })?;
+                    break;
                 }
                 if start.elapsed() >= timeout {
+                    kill_reason = Some(format!("yt-dlp timed out after {}s", timeout.as_secs()));
                     let _ = child.kill();
-                    let _ = child.wait_with_output();
-                    return Err(ProxyError::Extract(format!(
-                        "yt-dlp timed out after {}s",
-                        timeout.as_secs()
-                    )));
+                    status = child.wait().map_err(|e| {
+                        ProxyError::Extract(format!("yt-dlp wait failed: {e}"))
+                    })?;
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -292,9 +342,24 @@ pub(crate) fn run_with_timeout(
             }
         }
     }
-    child
-        .wait_with_output()
-        .map_err(|e| ProxyError::Extract(format!("yt-dlp output failed: {e}")))
+    // Collect drained output with a short grace period (a descendant
+    // holding a pipe end must not block us past the deadline).
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok((true, buf)) => stdout = buf,
+            Ok((false, buf)) => stderr = buf,
+            Err(_) => break,
+        }
+    }
+    if let Some(reason) = kill_reason {
+        return Err(ProxyError::Extract(reason));
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +374,8 @@ pub struct StreamExtractor {
     pub cache_dir: PathBuf,
     log: LogFn,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Cache-dir creation failure recorded at construction (fail fast on use).
+    dir_error: Mutex<Option<String>>,
     /// Test seam: replaces the yt-dlp extraction step.
     hook: Option<ExtractHook>,
 }
@@ -316,11 +383,18 @@ pub struct StreamExtractor {
 impl StreamExtractor {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         let cache_dir = cache_dir.into();
-        let _ = fs::create_dir_all(&cache_dir);
+        let dir_error = match fs::create_dir_all(&cache_dir) {
+            Ok(()) => None,
+            Err(e) => Some(format!(
+                "could not create cache dir {}: {e}",
+                cache_dir.display()
+            )),
+        };
         Self {
             cache_dir,
             log: Arc::new(|_| {}),
             locks: Mutex::new(HashMap::new()),
+            dir_error: Mutex::new(dir_error),
             hook: None,
         }
     }
@@ -395,6 +469,14 @@ impl StreamExtractor {
     }
 
     pub fn extract(&self, video_id: &str) -> Result<PathBuf, ProxyError> {
+        if let Some(msg) = self
+            .dir_error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Err(ProxyError::Extract(msg));
+        }
         if !is_valid_video_id(video_id) {
             return Err(ProxyError::Extract(format!("invalid videoId: {video_id:?}")));
         }
@@ -499,17 +581,24 @@ impl StreamExtractor {
         total
     }
 
-    /// Delete cached stream files; return freed byte count.
+    /// Delete cached stream files; return freed byte count (successful
+    /// removals only; failures are logged).
     pub fn clear_cache(&self) -> u64 {
         let mut freed = 0u64;
         if let Ok(entries) = fs::read_dir(&self.cache_dir) {
             for e in entries.flatten() {
                 let p = e.path();
                 if p.is_file() {
-                    if let Ok(m) = e.metadata() {
-                        freed += m.len();
+                    let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    match fs::remove_file(&p) {
+                        Ok(()) => freed += size,
+                        Err(err) => {
+                            (self.log)(&format!(
+                                "could not delete cache file {}: {err}",
+                                p.display()
+                            ));
+                        }
                     }
-                    let _ = fs::remove_file(&p);
                 }
             }
         }
@@ -557,6 +646,58 @@ struct HandlerState {
     token: String,
     extractor: Arc<StreamExtractor>,
     log: LogFn,
+}
+
+/// Counting semaphore bounding concurrent stream extractions so a flood
+/// of slow requests cannot exhaust threads/memory (each stream buffers
+/// up to 64 MiB). Health checks bypass the semaphore.
+struct Semaphore {
+    state: Mutex<usize>,
+    cvar: std::sync::Condvar,
+    max: usize,
+}
+
+impl Semaphore {
+    fn new(max: usize) -> Self {
+        Self {
+            state: Mutex::new(0),
+            cvar: std::sync::Condvar::new(),
+            max,
+        }
+    }
+
+    fn acquire(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut cur = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if *cur < self.max {
+                *cur += 1;
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline - now;
+            cur = match self.cvar.wait_timeout(cur, remaining) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    fn release(&self) {
+        let mut cur = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        *cur = cur.saturating_sub(1);
+        self.cvar.notify_one();
+    }
+}
+
+struct SemGuard(Arc<Semaphore>);
+impl Drop for SemGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
 }
 
 fn handle_request(request: tiny_http::Request, state: &HandlerState) {
@@ -720,13 +861,31 @@ impl StreamProxy {
             log: self.log.clone(),
         });
         let running = self.running.clone();
+        let semaphore = Arc::new(Semaphore::new(8));
         self.handle = Some(std::thread::spawn(move || {
             for request in server.incoming_requests() {
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
                 let state = state.clone();
-                std::thread::spawn(move || handle_request(request, &state));
+                let semaphore = semaphore.clone();
+                let is_stream = request.url().starts_with("/stream/");
+                std::thread::spawn(move || {
+                    let _guard = if is_stream {
+                        if semaphore.acquire(Duration::from_secs(5)) {
+                            Some(SemGuard(semaphore.clone()))
+                        } else {
+                            let _ = request.respond(error_response(
+                                503,
+                                "proxy busy; try again shortly",
+                            ));
+                            return;
+                        }
+                    } else {
+                        None
+                    };
+                    handle_request(request, &state);
+                });
             }
             running.store(false, Ordering::SeqCst);
         }));
@@ -741,7 +900,13 @@ impl StreamProxy {
         }
         // Wake the blocking accept loop with a complete dummy request
         // (a bare TCP connect would leave tiny_http waiting for a request).
-        if let Ok(mut s) = TcpStream::connect(format!("127.0.0.1:{}", self.bound_port)) {
+        // Connect to the actual bind address (loopback only for wildcard).
+        let wake_host = if self.host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            self.host.as_str()
+        };
+        if let Ok(mut s) = TcpStream::connect(format!("{wake_host}:{}", self.bound_port)) {
             use std::io::Write as _;
             let _ = s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
             let _ = s.flush();

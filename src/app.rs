@@ -41,8 +41,11 @@ enum WorkerMsg {
     ConnectResult { gen: u64, ok: bool, message: String },
     DownloadDone { gen: u64, ok: bool, message: String },
     LanIp(String),
+    LanFailed { message: String },
     CacheSize(u64),
     CacheCleared { freed: u64 },
+    CacheFailed { message: String },
+    ScanFailed { gen: u64, message: String },
 }
 
 pub struct CompanionApp {
@@ -61,8 +64,11 @@ pub struct CompanionApp {
     connect_ok: Option<bool>,
     download_url: String,
     tracks: Vec<PathBuf>,
+    track_names: Vec<String>,
     selected_track: usize,
     selected_path: Option<PathBuf>,
+    three_ds_ip_draft: String,
+    visuals_theme: String,
     player: PreviewPlayer,
     volume: f32,
     tx: SyncSender<WorkerMsg>,
@@ -120,11 +126,15 @@ impl CompanionApp {
             "127.0.0.1".to_string()
         };
 
+        let three_ds_ip_draft = config.last_3ds_ip.clone();
         let mut app = Self {
             download_url: String::new(),
             tracks: Vec::new(),
+            track_names: Vec::new(),
             selected_track: 0,
             selected_path: None,
+            three_ds_ip_draft,
+            visuals_theme: String::new(),
             player: PreviewPlayer::new(),
             volume: 0.8,
             config,
@@ -230,11 +240,20 @@ impl CompanionApp {
         self.busy_scan = true;
         let tx = self.tx.clone();
         let handle = std::thread::spawn(move || {
-            let tracks = catch_unwind(AssertUnwindSafe(|| {
+            match catch_unwind(AssertUnwindSafe(|| {
                 list_audio_files(&PathBuf::from(folder_str))
-            }))
-            .unwrap_or_default();
-            let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
+            })) {
+                Ok(tracks) => {
+                    let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::ScanFailed {
+                        gen,
+                        message: "Track scan failed unexpectedly; keeping previous list."
+                            .into(),
+                    });
+                }
+            }
         });
         self.track_worker(handle);
     }
@@ -246,9 +265,16 @@ impl CompanionApp {
         self.busy_lan = true;
         let tx = self.tx.clone();
         let handle = std::thread::spawn(move || {
-            let ip = catch_unwind(AssertUnwindSafe(detect_lan_ip))
-                .unwrap_or_else(|_| "127.0.0.1".to_string());
-            let _ = tx.send(WorkerMsg::LanIp(ip));
+            match catch_unwind(AssertUnwindSafe(detect_lan_ip)) {
+                Ok(ip) => {
+                    let _ = tx.send(WorkerMsg::LanIp(ip));
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::LanFailed {
+                        message: "LAN detection failed; keeping previous address.".into(),
+                    });
+                }
+            }
         });
         self.track_worker(handle);
     }
@@ -261,9 +287,16 @@ impl CompanionApp {
         let tx = self.tx.clone();
         let extractor = self.proxy.extractor.clone();
         let handle = std::thread::spawn(move || {
-            let size = catch_unwind(AssertUnwindSafe(|| extractor.cache_size_bytes()))
-                .unwrap_or(0);
-            let _ = tx.send(WorkerMsg::CacheSize(size));
+            match catch_unwind(AssertUnwindSafe(|| extractor.cache_size_bytes())) {
+                Ok(size) => {
+                    let _ = tx.send(WorkerMsg::CacheSize(size));
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::CacheFailed {
+                        message: "Cache size check failed.".into(),
+                    });
+                }
+            }
         });
         self.track_worker(handle);
     }
@@ -276,10 +309,17 @@ impl CompanionApp {
         let tx = self.tx.clone();
         let extractor = self.proxy.extractor.clone();
         let handle = std::thread::spawn(move || {
-            let freed = catch_unwind(AssertUnwindSafe(|| extractor.clear_cache()))
-                .unwrap_or(0);
-            let _ = tx.send(WorkerMsg::CacheCleared { freed });
-            let _ = tx.send(WorkerMsg::CacheSize(0));
+            match catch_unwind(AssertUnwindSafe(|| extractor.clear_cache())) {
+                Ok(freed) => {
+                    let _ = tx.send(WorkerMsg::CacheCleared { freed });
+                    let _ = tx.send(WorkerMsg::CacheSize(0));
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::CacheFailed {
+                        message: "Cache clear failed unexpectedly.".into(),
+                    });
+                }
+            }
         });
         self.track_worker(handle);
     }
@@ -354,11 +394,18 @@ impl CompanionApp {
         let url = self.download_url.clone();
         let folder = PathBuf::from(self.config.download_folder.trim());
         let cancel = self.cancel.clone();
+        let dropped = self.dropped_counter.clone();
         let handle = std::thread::spawn(move || {
             let tx_log = tx.clone();
+            let dropped_log = dropped.clone();
             let log = move |line: &str| {
                 // Progress lines are droppable; terminal results use send().
-                let _ = tx_log.try_send(WorkerMsg::Status(line.to_string()));
+                if tx_log
+                    .try_send(WorkerMsg::Status(line.to_string()))
+                    .is_err()
+                {
+                    dropped_log.fetch_add(1, Ordering::SeqCst);
+                }
             };
             let work = AssertUnwindSafe(|| download_tracks(&url, &folder, &log, &cancel));
             match catch_unwind(work) {
@@ -372,8 +419,18 @@ impl CompanionApp {
                             folder.display()
                         ),
                     });
-                    let tracks = list_audio_files(&folder);
-                    let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
+                    match catch_unwind(AssertUnwindSafe(|| list_audio_files(&folder))) {
+                        Ok(tracks) => {
+                            let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
+                        }
+                        Err(_) => {
+                            let _ = tx.send(WorkerMsg::ScanFailed {
+                                gen,
+                                message:
+                                    "Track list refresh failed after download.".into(),
+                            });
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     let _ = tx.send(WorkerMsg::DownloadDone {
@@ -406,7 +463,8 @@ impl CompanionApp {
         let handle = std::thread::spawn(move || {
             let msg = catch_unwind(AssertUnwindSafe(|| update_yt_dlp(Some(&cancel))))
                 .unwrap_or_else(|_| "yt-dlp update worker failed".to_string());
-            let ver = get_yt_dlp_version();
+            let ver = catch_unwind(AssertUnwindSafe(get_yt_dlp_version))
+                .unwrap_or_else(|_| "unknown (worker error)".to_string());
             let _ = tx.send(WorkerMsg::ProxyLog(format!("yt-dlp update: {msg}")));
             let _ = tx.send(WorkerMsg::YtDlpVersion { gen, version: ver });
             let _ = tx.send(WorkerMsg::Status(format!("yt-dlp update: {msg}")));
@@ -440,8 +498,10 @@ impl CompanionApp {
                     }
                 }
                 WorkerMsg::Tracks { gen, tracks } => {
-                    let is_scan = gen == self.scan_gen && self.busy_scan;
-                    let is_download = gen == self.download_gen && self.busy_download;
+                    // Accept by generation only: DownloadDone (sent first)
+                    // already cleared busy_download when Tracks arrives.
+                    let is_scan = gen == self.scan_gen;
+                    let is_download = gen == self.download_gen;
                     if !is_scan && !is_download {
                         continue; // stale scan/download result
                     }
@@ -451,6 +511,15 @@ impl CompanionApp {
                     let was_playing = self.player.current().map(|p| p.to_path_buf());
                     let prev_selected = self.selected_path.clone();
                     self.tracks = tracks;
+                    self.track_names = self
+                        .tracks
+                        .iter()
+                        .map(|p| {
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        })
+                        .collect();
                     if let Some(prev) = &prev_selected {
                         if let Some(i) = self.tracks.iter().position(|p| p == prev) {
                             self.selected_track = i;
@@ -502,6 +571,26 @@ impl CompanionApp {
                     self.config.lan_ip = ip;
                     self.save_config();
                 }
+                WorkerMsg::LanFailed { message } => {
+                    self.busy_lan = false;
+                    self.status_is_error = true;
+                    self.status = message;
+                }
+                WorkerMsg::CacheFailed { message } => {
+                    self.busy_cache = false;
+                    self.status_is_error = true;
+                    self.status = message;
+                }
+                WorkerMsg::ScanFailed { gen, message } => {
+                    if gen == self.scan_gen {
+                        self.busy_scan = false;
+                    }
+                    if gen == self.download_gen {
+                        self.busy_download = false;
+                    }
+                    self.status_is_error = true;
+                    self.status = message;
+                }
                 WorkerMsg::CacheSize(size) => {
                     self.cache_size = Some(size);
                     self.busy_cache = false;
@@ -517,12 +606,15 @@ impl CompanionApp {
     }
 
     fn toggle_theme(&mut self) {
+        let previous = self.config.ui_theme.clone();
         self.config.ui_theme = if self.config.ui_theme == "win_vista" {
             "metro".to_string()
         } else {
             "win_vista".to_string()
         };
-        self.save_config();
+        if !self.save_config() {
+            self.config.ui_theme = previous;
+        }
     }
 
     fn apply_port_input(&mut self) -> bool {
@@ -535,14 +627,22 @@ impl CompanionApp {
                     self.port_input = self.proxy.bound_port().to_string();
                     return false;
                 }
+                let previous = self.config.port;
                 self.proxy.port = p;
                 self.config.port = p;
-                self.save_config();
-                true
+                if self.save_config() {
+                    true
+                } else {
+                    self.proxy.port = previous;
+                    self.config.port = previous;
+                    self.port_input = previous.to_string();
+                    false
+                }
             }
             _ => {
                 self.status_is_error = true;
                 self.status = "Port must be a number between 1 and 65535.".into();
+                self.port_input = self.proxy.port.to_string();
                 false
             }
         }
@@ -553,7 +653,13 @@ impl eframe::App for CompanionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker();
         self.player.poll();
-        let p = theme::apply_visuals(ctx, &self.config.ui_theme);
+        // Reapply the full style only when the theme actually changed.
+        let p = if self.visuals_theme != self.config.ui_theme {
+            self.visuals_theme = self.config.ui_theme.clone();
+            theme::apply_visuals(ctx, &self.config.ui_theme)
+        } else {
+            theme::palette_for(&self.config.ui_theme)
+        };
 
         // Top Aurora / Metro header banner
         egui::TopBottomPanel::top("header_banner")
@@ -632,8 +738,23 @@ impl eframe::App for CompanionApp {
         if self.proxy.is_running() {
             self.proxy.stop();
         }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
+        // Bounded join: give workers 2s to observe cancel and finish,
+        // then detach (process exit terminates any stragglers).
+        let pending: Vec<JoinHandle<()>> = std::mem::take(&mut self.workers);
+        if !pending.is_empty() {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                for handle in pending {
+                    let _ = handle.join();
+                }
+                let _ = tx.send(());
+            });
+            if rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .is_err()
+            {
+                eprintln!("warning: worker threads did not stop within 2s; detaching");
+            }
         }
         self.save_config();
     }
@@ -665,8 +786,16 @@ impl CompanionApp {
         } else {
             egui::Rounding::same(2.0)
         };
+        let icon_img = egui::Image::new(theme::icon_image(icon))
+            .fit_to_exact_size(egui::Vec2::splat(18.0));
+        let icon_img = if p.is_dark {
+            // Dull the glossy Vista icon artwork for Metro.
+            icon_img.tint(egui::Color32::from_rgb(200, 200, 200))
+        } else {
+            icon_img
+        };
         let btn = egui::Button::image_and_text(
-            egui::Image::new(theme::icon_image(icon)).fit_to_exact_size(egui::Vec2::splat(18.0)),
+            icon_img,
             egui::RichText::new(label).color(text_color).strong(),
         )
         .fill(fill)
@@ -680,6 +809,7 @@ impl CompanionApp {
 
     fn proxy_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let running = self.proxy.is_running();
                 let status_text = if running {
@@ -719,10 +849,9 @@ impl CompanionApp {
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Port");
-                    let port_locked = self.proxy.is_running();
-                    let port_resp = ui.add_enabled(
-                        !port_locked,
-                        egui::TextEdit::singleline(&mut self.port_input).desired_width(90.0),
+                    let port_resp = ui.add_sized(
+                        [90.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.port_input),
                     );
                     if port_resp.lost_focus() {
                         self.apply_port_input();
@@ -735,16 +864,23 @@ impl CompanionApp {
                     ui.end_row();
 
                     ui.label("LAN IPv4");
-                    let lan_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.lan_ip).desired_width(180.0),
+                    let lan_resp = ui.add_sized(
+                        [180.0, 24.0],
+                        egui::TextEdit::singleline(&mut self.lan_ip),
                     );
                     if lan_resp.lost_focus() {
                         if crate::network::is_valid_ipv4(&self.lan_ip) {
                             self.config.lan_ip = self.lan_ip.clone();
+                            self.status_is_error = false;
                             self.save_config();
                         } else {
                             self.status_is_error = true;
                             self.status = "LAN IPv4 must be a valid IPv4 address.".into();
+                            self.lan_ip = if self.config.lan_ip.is_empty() {
+                                "127.0.0.1".to_string()
+                            } else {
+                                self.config.lan_ip.clone()
+                            };
                         }
                     }
                     if ui
@@ -756,28 +892,47 @@ impl CompanionApp {
                     ui.end_row();
 
                     ui.label("Proxy URL");
-                    let mut url_readonly = self.proxy_url();
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut url_readonly).desired_width(280.0),
-                    );
+                    let url_text = self.proxy_url();
+                    egui::Frame::none()
+                        .fill(p.input_background)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .rounding(theme::inner_rounding(p))
+                        .inner_margin(egui::Margin::same(4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(url_text)
+                                    .color(p.text)
+                                    .monospace(),
+                            );
+                        });
                     ui.label("");
                     ui.end_row();
 
                     ui.label("Proxy token");
-                    let mut tok_display = self.config.proxy_token.clone();
-                    ui.add_enabled(
-                        false,
-                        egui::TextEdit::singleline(&mut tok_display)
-                            .password(!self.show_token)
-                            .desired_width(280.0),
-                    );
+                    let tok_display = if self.show_token {
+                        self.config.proxy_token.clone()
+                    } else {
+                        "••••••••••••••••••".to_string()
+                    };
+                    egui::Frame::none()
+                        .fill(p.input_background)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .rounding(theme::inner_rounding(p))
+                        .inner_margin(egui::Margin::same(4.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(tok_display)
+                                    .color(p.text)
+                                    .monospace(),
+                            );
+                        });
                     ui.horizontal(|ui| {
                         let toggle_txt = if self.show_token { "Hide" } else { "Show" };
                         if ui.button(toggle_txt).clicked() {
                             self.show_token = !self.show_token;
                         }
                         if ui.button("Regenerate").clicked() {
+                            let previous = self.config.proxy_token.clone();
                             let new_token = self.config.regenerate_token();
                             self.proxy.token = new_token.to_string();
                             if self.save_config() {
@@ -787,6 +942,9 @@ impl CompanionApp {
                                 );
                                 self.status_is_error = false;
                                 self.status = "New proxy token generated and saved.".into();
+                            } else {
+                                self.config.proxy_token = previous.clone();
+                                self.proxy.token = previous;
                             }
                         }
                     });
@@ -833,6 +991,7 @@ impl CompanionApp {
 
         ui.add_space(10.0);
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(egui::RichText::new("Live Request Log").strong().color(p.primary));
             ui.add_space(4.0);
             egui::Frame::none()
@@ -863,10 +1022,12 @@ impl CompanionApp {
                         });
                 });
         });
+        ui.add_space(12.0);
     }
 
     fn connect_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new("1-Click Wi-Fi Setup for YTM-3DS")
                     .strong()
@@ -887,18 +1048,21 @@ impl CompanionApp {
                 .show(ui, |ui| {
                     ui.label("3DS IP address");
                     if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.config.last_3ds_ip)
-                                .desired_width(180.0)
+                        .add_sized(
+                            [180.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.three_ds_ip_draft)
                                 .hint_text("192.168.1.42"),
                         )
                         .lost_focus()
                     {
-                        if crate::network::is_valid_ipv4(&self.config.last_3ds_ip) {
+                        if crate::network::is_valid_ipv4(&self.three_ds_ip_draft) {
+                            self.config.last_3ds_ip = self.three_ds_ip_draft.clone();
+                            self.status_is_error = false;
                             self.save_config();
                         } else {
                             self.status_is_error = true;
                             self.status = "3DS IP must be a valid IPv4 address.".into();
+                            self.three_ds_ip_draft = self.config.last_3ds_ip.clone();
                         }
                     }
                     ui.label(
@@ -909,35 +1073,24 @@ impl CompanionApp {
                     ui.end_row();
 
                     ui.label("6-digit PIN");
-                    ui.add(
+                    let pin_resp = ui.add_sized(
+                        [120.0, 24.0],
                         egui::TextEdit::singleline(&mut self.pin)
                             .password(true)
-                            .desired_width(120.0)
                             .hint_text("123456"),
                     );
+                    if pin_resp.lost_focus()
+                        && !self.pin.is_empty()
+                        && !crate::connect3ds::is_valid_pin(&self.pin)
+                    {
+                        self.status_is_error = true;
+                        self.status = "PIN must be exactly 6 digits.".into();
+                    }
                     ui.label(
                         egui::RichText::new("Single-use PIN on 3DS")
                             .color(p.muted_text)
                             .small(),
                     );
-                    ui.end_row();
-
-                    ui.label("Payload");
-                    ui.vertical(|ui| {
-                        if ui
-                            .checkbox(&mut self.config.include_proxy, "Send Proxy URL + token")
-                            .changed()
-                        {
-                            self.save_config();
-                        }
-                        if ui
-                            .checkbox(&mut self.config.include_cookies, "Send YouTube cookies")
-                            .changed()
-                        {
-                            self.save_config();
-                        }
-                    });
-                    ui.label("");
                     ui.end_row();
 
                     ui.label("Cookie source");
@@ -966,15 +1119,30 @@ impl CompanionApp {
 
                     if self.config.cookie_source == "cookies.txt" {
                         ui.label("cookies.txt path");
-                        ui.add(
+                        ui.add_sized(
+                            [300.0, 24.0],
                             egui::TextEdit::singleline(&mut self.cookies_txt_path)
-                                .desired_width(300.0)
                                 .hint_text("C:\\Users\\you\\Desktop\\cookies.txt"),
                         );
                         ui.label("");
                         ui.end_row();
                     }
                 });
+
+            ui.add_space(8.0);
+            ui.label("Payload");
+            if ui
+                .checkbox(&mut self.config.include_proxy, "Send Proxy URL + token")
+                .changed()
+            {
+                self.save_config();
+            }
+            if ui
+                .checkbox(&mut self.config.include_cookies, "Send YouTube cookies")
+                .changed()
+            {
+                self.save_config();
+            }
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -987,17 +1155,30 @@ impl CompanionApp {
                 )
                 .clicked()
                 {
-                    if !crate::network::is_valid_ipv4(&self.config.last_3ds_ip) {
+                    let draft_ip = self.three_ds_ip_draft.trim().to_string();
+                    if !crate::network::is_valid_ipv4(&draft_ip) {
                         self.status_is_error = true;
                         self.status = "Enter a valid 3DS IP address first.".into();
-                    } else if !crate::network::is_private_lan_ipv4(&self.config.last_3ds_ip) {
+                    } else if !crate::network::is_private_lan_ipv4(&draft_ip) {
                         self.status_is_error = true;
                         self.status =
                             "3DS IP must be a private LAN address (e.g. 192.168.x.x).".into();
                     } else if !crate::connect3ds::is_valid_pin(&self.pin) {
                         self.status_is_error = true;
                         self.status = "PIN must be exactly 6 digits.".into();
+                    } else if self.config.cookie_source == "cookies.txt"
+                        && self.config.include_cookies
+                        && !self.cookies_txt_path.trim().is_empty()
+                        && !PathBuf::from(self.cookies_txt_path.trim()).is_file()
+                    {
+                        self.status_is_error = true;
+                        self.status = format!(
+                            "cookies.txt not found: {}",
+                            self.cookies_txt_path.trim()
+                        );
                     } else {
+                        self.config.last_3ds_ip = draft_ip;
+                        self.status_is_error = false;
                         self.save_config();
                         self.connect_ok = None;
                         self.connect_status = "Connecting to 3DS...".into();
@@ -1023,10 +1204,12 @@ impl CompanionApp {
                 .small(),
             );
         });
+        ui.add_space(12.0);
     }
 
     fn player_tab(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Offline SD Sync (Playlists & Songs)")
                     .strong()
@@ -1039,9 +1222,9 @@ impl CompanionApp {
                 .spacing([8.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("YouTube Music URL");
-                    ui.add(
+                    ui.add_sized(
+                        [380.0, 24.0],
                         egui::TextEdit::singleline(&mut self.download_url)
-                            .desired_width(380.0)
                             .hint_text("https://music.youtube.com/playlist?list=..."),
                     );
                     if theme::accent_button_enabled(
@@ -1054,12 +1237,20 @@ impl CompanionApp {
                     .clicked()
                     {
                         self.save_config();
-                        if self.download_url.trim().is_empty() {
+                        let folder_path =
+                            PathBuf::from(self.config.download_folder.trim());
+                        if let Err(e) =
+                            crate::downloader::validate_download_url(&self.download_url)
+                        {
                             self.status_is_error = true;
-                            self.status = "Paste a YouTube Music song or playlist URL first.".into();
+                            self.status = format!("Download URL: {e}");
                         } else if self.config.download_folder.trim().is_empty() {
                             self.status_is_error = true;
                             self.status = "Enter a download folder (e.g. D:\\music) first.".into();
+                        } else if folder_path.exists() && !folder_path.is_dir() {
+                            self.status_is_error = true;
+                            self.status =
+                                "Download folder path exists but is not a folder.".into();
                         } else {
                             self.spawn_download();
                             self.status_is_error = false;
@@ -1070,9 +1261,9 @@ impl CompanionApp {
 
                     ui.label("Save to folder");
                     if ui
-                        .add(
+                        .add_sized(
+                            [380.0, 24.0],
                             egui::TextEdit::singleline(&mut self.config.download_folder)
-                                .desired_width(380.0)
                                 .hint_text("D:\\music (3DS SD card)"),
                         )
                         .lost_focus()
@@ -1084,7 +1275,13 @@ impl CompanionApp {
                         .clicked()
                     {
                         self.save_config();
-                        self.spawn_refresh_tracks();
+                        if self.config.download_folder.trim().is_empty() {
+                            self.status_is_error = true;
+                            self.status =
+                                "Enter a download folder first, then Refresh Tracks.".into();
+                        } else {
+                            self.spawn_refresh_tracks();
+                        }
                     }
                     ui.end_row();
                 });
@@ -1092,6 +1289,7 @@ impl CompanionApp {
 
         ui.add_space(10.0);
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(format!("Local Tracks ({})", self.tracks.len()))
                     .strong()
@@ -1120,14 +1318,21 @@ impl CompanionApp {
                             } else {
                                 let tracks_len = self.tracks.len();
                                 for i in 0..tracks_len {
-                                    let name = self.tracks[i]
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().to_string())
+                                    let name = self
+                                        .track_names
+                                        .get(i)
+                                        .cloned()
                                         .unwrap_or_default();
+                                    let label = if i == self.selected_track {
+                                        egui::RichText::new(name)
+                                            .color(egui::Color32::WHITE)
+                                    } else {
+                                        egui::RichText::new(name).color(p.text)
+                                    };
                                     let resp = ui.selectable_value(
                                         &mut self.selected_track,
                                         i,
-                                        name,
+                                        label,
                                     );
                                     if resp.changed() {
                                         self.selected_path =
@@ -1136,6 +1341,8 @@ impl CompanionApp {
                                     if resp.double_clicked() {
                                         match self.player.play(Some(i)) {
                                             Ok(()) => {
+                                                self.selected_path =
+                                                    self.tracks.get(i).cloned();
                                                 self.status_is_error = false;
                                                 self.status = "Playing track.".into();
                                             }
@@ -1152,12 +1359,10 @@ impl CompanionApp {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let play_btn = egui::Button::image_and_text(
-                    egui::Image::new(theme::icon_image("play"))
-                        .fit_to_exact_size(egui::Vec2::splat(18.0)),
-                    "Play",
-                );
-                if ui.add(play_btn).clicked() {
+                let can_play = !self.tracks.is_empty() && !self.player.is_playing();
+                if theme::accent_button_enabled(ui, p, Some("play"), "Play", can_play)
+                    .clicked()
+                {
                     match self.player.play(Some(self.selected_track)) {
                         Ok(()) => {
                             self.status_is_error = false;
@@ -1212,5 +1417,6 @@ impl CompanionApp {
                 );
             }
         });
+        ui.add_space(12.0);
     }
 }

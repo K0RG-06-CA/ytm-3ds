@@ -278,6 +278,7 @@ pub fn send_connect_with_port(
     );
     let url = format!("http://{ip}:{port}{LOGIN_PATH}");
     let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(timeout_secs.max(1)))
         .timeout_connect(Duration::from_secs(timeout_secs))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(timeout_secs))
@@ -317,7 +318,8 @@ pub fn send_connect_with_port(
             }
         }
         Err(ureq::Error::Status(code, r)) => {
-            let s = read_capped(&mut r.into_reader()).unwrap_or_default();
+            let s = read_capped(&mut r.into_reader())
+                .unwrap_or_else(|e| format!("(unreadable reply: {e})"));
             (code, s)
         }
         Err(e) => {

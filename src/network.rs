@@ -7,19 +7,27 @@ use std::net::{Ipv4Addr, UdpSocket};
 /// Uses a UDP `connect` (sends no traffic) to pick the outward-facing
 /// interface, then loopback as fallback.
 pub fn detect_lan_ip() -> String {
-    for target in ["8.8.8.8:80", "1.1.1.1:80"] {
+    // Prefer a private LAN address; keep the first non-private result
+    // only as a last resort before loopback.
+    let mut fallback: Option<String> = None;
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.0.1:80"] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(addr) = sock.local_addr() {
-                    let ip = addr.ip();
-                    if let std::net::IpAddr::V4(v4) = ip {
-                        return v4.to_string();
+                    if let std::net::IpAddr::V4(v4) = addr.ip() {
+                        let s = v4.to_string();
+                        if is_private_lan_ipv4(&s) {
+                            return s;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(s);
+                        }
                     }
                 }
             }
         }
     }
-    "127.0.0.1".to_string()
+    fallback.unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
 pub fn is_valid_ipv4(value: &str) -> bool {

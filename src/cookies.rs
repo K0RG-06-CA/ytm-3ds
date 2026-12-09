@@ -135,12 +135,24 @@ pub fn parse_cookies_txt(text: &str) -> Vec<Cookie> {
     cookies
 }
 
+/// Refuse absurd cookie files before reading them into memory.
+const MAX_COOKIES_FILE_BYTES: u64 = 1024 * 1024;
+
 pub fn load_cookies_txt(path: &Path) -> Result<String, CookieError> {
     if !path.is_file() {
         return Err(CookieError(format!(
             "cookies file not found: {}",
             path.display()
         )));
+    }
+    if let Ok(m) = std::fs::metadata(path) {
+        if m.len() > MAX_COOKIES_FILE_BYTES {
+            return Err(CookieError(format!(
+                "cookies file too large ({} bytes): {}",
+                m.len(),
+                path.display()
+            )));
+        }
     }
     let text = std::fs::read_to_string(path).map_err(|e| {
         CookieError(format!("could not read cookies file {}: {e}", path.display()))
@@ -156,7 +168,22 @@ fn fresh_cookie_temp_dir() -> Result<PathBuf, CookieError> {
             &generate_proxy_token()[..8]
         ));
         match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok(dir),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Err(e) = std::fs::set_permissions(
+                        &dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    ) {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(CookieError(format!(
+                            "could not restrict cookie temp dir permissions: {e}"
+                        )));
+                    }
+                }
+                return Ok(dir);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
                 return Err(CookieError(format!(
@@ -221,6 +248,15 @@ pub fn browser_cookie_header(source: &str) -> Result<String, CookieError> {
                 return Err(CookieError(format!(
                     "could not read {source} cookies: {tail}"
                 )));
+            }
+            if let Ok(m) = std::fs::metadata(&cookies_file) {
+                if m.len() > MAX_COOKIES_FILE_BYTES {
+                    let _ = remove_cookie_temp_dir(&tmp_dir);
+                    return Err(CookieError(format!(
+                        "could not read {source} cookies: exported file too large ({} bytes)",
+                        m.len()
+                    )));
+                }
             }
             match std::fs::read_to_string(&cookies_file) {
                 Ok(text) => {

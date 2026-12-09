@@ -161,8 +161,16 @@ impl PreviewPlayer {
                 path.display()
             ))
         })?;
-        let sink = Sink::try_new(&handle)
-            .map_err(|e| PlayerError(format!("audio device unavailable: {e}")))?;
+        let sink = match Sink::try_new(&handle) {
+            Ok(s) => s,
+            Err(e) => {
+                self._stream = None;
+                self.handle = None;
+                let msg = format!("audio device unavailable: {e}");
+                self.backend_error = Some(msg.clone());
+                return Err(PlayerError(msg));
+            }
+        };
         if let Some(old) = self.sink.take() {
             old.stop();
         }
@@ -211,6 +219,7 @@ impl PreviewPlayer {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
+        let volume = if volume.is_nan() { 0.0 } else { volume };
         self.volume = volume.clamp(0.0, 1.0);
         if let Some(sink) = &self.sink {
             sink.set_volume(self.volume);
