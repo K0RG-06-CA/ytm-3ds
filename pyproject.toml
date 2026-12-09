@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ytm-3ds-companion"
+version = "0.1.0"
+description = "Desktop companion for YTM-3DS: stream proxy, 1-click connect, SD sync"
+requires-python = ">=3.10"
+dependencies = [
+    "yt-dlp>=2024.10.1",
+]
+
+[project.optional-dependencies]
+player = ["pygame>=2.5"]
+dev = ["pytest"]
+
+[project.scripts]
+ytm-3ds-companion = "ytm3ds_companion.app:main"
+
+[tool.setuptools]
+packages = ["ytm3ds_companion", "ytm3ds_companion.theme"]
