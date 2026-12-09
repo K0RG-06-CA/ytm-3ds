@@ -12,7 +12,7 @@
 use std::io::Read;
 use std::time::Duration;
 
-use crate::network::is_valid_ipv4;
+use crate::network::{is_private_lan_ipv4, is_valid_ipv4};
 
 pub const LOGIN_PORT: u16 = 8080;
 pub const LOGIN_PATH: &str = "/login";
@@ -120,18 +120,17 @@ pub fn summarize_reply_inner(raw: &str) -> String {
     if !raw.contains('<') {
         return raw.chars().take(140).collect();
     }
-    let lower = raw.to_lowercase();
     // <div class="err">...</div>
-    if let Some(start) = find_err_div(&lower) {
-        if let Some(end) = lower[start..].find("</div>") {
+    if let Some(start) = find_err_div(raw) {
+        if let Some(end) = find_ci(&raw[start..], "</div>") {
             let inner = &raw[start..start + end];
             return truncate140(clean_text(inner));
         }
     }
     // first <p>...</p>
-    if let Some(start) = lower.find("<p>") {
+    if let Some(start) = find_ci(raw, "<p>") {
         let after = &raw[start + 3..];
-        if let Some(end) = after.to_lowercase().find("</p>") {
+        if let Some(end) = find_ci(after, "</p>") {
             return truncate140(clean_text(&after[..end]));
         }
     }
@@ -139,12 +138,11 @@ pub fn summarize_reply_inner(raw: &str) -> String {
     let mut text = raw.to_string();
     for tag in ["style", "script"] {
         loop {
-            let lower_text = text.to_lowercase();
             let open = format!("<{tag}");
-            let Some(i) = lower_text.find(&open) else { break };
-            let Some(gt) = lower_text[i..].find('>') else { break };
+            let Some(i) = find_ci(&text, &open) else { break };
+            let Some(gt) = find_ci(&text[i..], ">") else { break };
             let close = format!("</{tag}>");
-            let Some(ci) = lower_text[i + gt..].find(&close) else { break };
+            let Some(ci) = find_ci(&text[i + gt..], &close) else { break };
             let end = i + gt + ci + close.len();
             text.replace_range(i..end, " ");
         }
@@ -152,11 +150,29 @@ pub fn summarize_reply_inner(raw: &str) -> String {
     truncate140(clean_text(&text))
 }
 
-fn find_err_div(lower: &str) -> Option<usize> {
+/// ASCII-case-insensitive search returning a byte offset into `haystack`.
+/// Needles are ASCII; matches start and end on ASCII bytes, so offsets are
+/// always valid char boundaries in the original string (unlike offsets
+/// taken from a `to_lowercase()` copy, whose byte lengths can differ).
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || n.len() > h.len() {
+        return None;
+    }
+    (0..=h.len() - n.len()).find(|&i| {
+        h[i..i + n.len()]
+            .iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn find_err_div(raw: &str) -> Option<usize> {
     // Find `class="err"` / `class='err'` inside a div, return index just past `>`.
     for pat in ["class=\"err\"", "class='err'"] {
-        if let Some(i) = lower.find(pat) {
-            if let Some(gt) = lower[i..].find('>') {
+        if let Some(i) = find_ci(raw, pat) {
+            if let Some(gt) = find_ci(&raw[i..], ">") {
                 return Some(i + gt + 1);
             }
         }
@@ -230,6 +246,13 @@ pub fn send_connect_with_port(
             message: format!("invalid 3DS IP address: {ip:?}"),
         };
     }
+    if !is_private_lan_ipv4(ip) {
+        return ConnectResult {
+            ok: false,
+            status: None,
+            message: format!("3DS IP must be a private LAN address: {ip:?}"),
+        };
+    }
     if !is_valid_pin(pin) {
         return ConnectResult {
             ok: false,
@@ -258,22 +281,43 @@ pub fn send_connect_with_port(
         .timeout_connect(Duration::from_secs(timeout_secs))
         .timeout_read(Duration::from_secs(timeout_secs))
         .timeout_write(Duration::from_secs(timeout_secs))
+        .redirects(0)
         .build();
     let resp = agent
         .post(&url)
         .set("Content-Type", "application/x-www-form-urlencoded")
         .set("Host", &format!("{ip}:{port}"))
         .send_bytes(&body);
+    // Bounded body read: a rogue or trickling peer must not grow memory
+    // without limit, and a failed/oversized read is never a "Connected".
+    const MAX_REPLY_BYTES: u64 = 64 * 1024;
+    fn read_capped(reader: &mut dyn Read) -> Result<String, String> {
+        let mut buf = Vec::new();
+        reader
+            .take(MAX_REPLY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() as u64 > MAX_REPLY_BYTES {
+            return Err("reply too large".into());
+        }
+        String::from_utf8(buf).map_err(|e| format!("reply is not valid UTF-8: {e}"))
+    }
     let (status, raw) = match resp {
         Ok(r) => {
             let status = r.status();
-            let mut s = String::new();
-            let _ = r.into_reader().read_to_string(&mut s);
-            (status, s)
+            match read_capped(&mut r.into_reader()) {
+                Ok(s) => (status, s),
+                Err(e) => {
+                    return ConnectResult {
+                        ok: false,
+                        status: Some(status),
+                        message: format!("could not read 3DS reply: {e}"),
+                    }
+                }
+            }
         }
         Err(ureq::Error::Status(code, r)) => {
-            let mut s = String::new();
-            let _ = r.into_reader().read_to_string(&mut s);
+            let s = read_capped(&mut r.into_reader()).unwrap_or_default();
             (code, s)
         }
         Err(e) => {
@@ -285,7 +329,7 @@ pub fn send_connect_with_port(
         }
     };
 
-    let clean = truncate140(summarize_reply(&raw.trim()));
+    let clean = truncate140(summarize_reply(raw.trim()));
     match status {
         200 => ConnectResult {
             ok: true,
@@ -377,6 +421,61 @@ mod tests {
         assert!(!is_valid_pin("12345a"));
         assert!(!is_valid_pin("1234567"));
         assert!(!is_valid_pin(""));
+    }
+
+    #[test]
+    fn summarize_reply_unicode_case_expansions_do_not_panic() {
+        // U+212A (Kelvin) and U+0130 (I with dot) change byte length under
+        // Unicode lowercase; offsets must stay valid in the original text.
+        let kelvin = "<div class=\"err\">Bad \u{212A} PIN</div>";
+        assert_eq!(summarize_reply(kelvin), "Bad \u{212A} PIN");
+        let turkish = "<p>Hi \u{0130}stanbul</p><p>second</p>";
+        assert_eq!(summarize_reply(turkish), "Hi \u{0130}stanbul");
+        let styled = "<style>\u{0130}{}</style><body>\u{212A}done</body>";
+        assert_eq!(summarize_reply(styled), "\u{212A}done");
+        let upper = "<DIV CLASS=\"ERR\">Wrong PIN</DIV>";
+        assert_eq!(summarize_reply(upper), "Wrong PIN");
+    }
+
+    #[test]
+    fn public_ip_rejected_before_connect() {
+        let r = send_connect("8.8.8.8", "123456", "http://h:1", "t", "", true, true);
+        assert!(!r.ok);
+        assert_eq!(r.status, None);
+        assert!(r.message.contains("private LAN"), "{}", r.message);
+    }
+
+    #[test]
+    fn oversized_reply_is_not_connected() {
+        use std::io::Write as _;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let big = "x".repeat(70 * 1024);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{big}",
+                big.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let r = send_connect_with_port(
+            "127.0.0.1",
+            "123456",
+            "http://h:1",
+            "t",
+            "",
+            true,
+            true,
+            port,
+            10,
+        );
+        assert!(!r.ok, "oversized 200 must not report Connected: {}", r.message);
+        assert_eq!(r.status, Some(200));
+        assert!(r.message.contains("too large") || r.message.contains("read"), "{}", r.message);
+        let _ = server.join();
     }
 
     #[test]

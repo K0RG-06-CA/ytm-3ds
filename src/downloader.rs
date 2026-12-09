@@ -9,10 +9,13 @@
 
 use std::fmt;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
-use crate::proxy::{YTDLP_FORMAT, MAX_STREAM_BYTES};
+use crate::proxy::{max_filesize_arg, run_with_timeout, sniff_audio_kind, ProxyError, YTDLP_FORMAT, MAX_STREAM_BYTES};
 
 pub const MAX_FILENAME_CHARS: usize = 80;
 pub const AUDIO_SUFFIXES: [&str; 5] = [".webm", ".opus", ".ogg", ".mp3", ".wav"];
@@ -141,63 +144,145 @@ fn has_audio_suffix(path: &Path) -> bool {
     AUDIO_SUFFIXES.contains(&format!(".{ext}").as_str())
 }
 
-/// Download a single track or playlist URL to `folder` via `yt-dlp`.
-///
-/// Runs in the caller's thread — the GUI calls this from a worker.
-/// `log` receives progress lines.
-pub fn download_tracks(
-    url: &str,
-    folder: &Path,
-    log: &dyn Fn(&str),
-) -> Result<Vec<PathBuf>, DownloadError> {
+/// Validate a user-supplied download URL before it reaches yt-dlp:
+/// https only, YouTube hosts only, no leading dash or embedded controls.
+/// Returns the trimmed URL.
+pub fn validate_download_url(url: &str) -> Result<String, DownloadError> {
     let url = url.trim();
     if url.is_empty() {
         return Err(DownloadError(
             "paste a YouTube Music song or playlist URL first".into(),
         ));
     }
+    if url.starts_with('-') {
+        return Err(DownloadError("URL must not start with '-'".into()));
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(DownloadError("URL contains whitespace or control characters".into()));
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(DownloadError("URL must start with https://".into()));
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.contains('@') {
+        return Err(DownloadError("URL must not contain credentials".into()));
+    }
+    let host = authority.split(':').next().unwrap_or_default().to_lowercase();
+    let allowed = host == "music.youtube.com"
+        || host == "youtube.com"
+        || host == "www.youtube.com"
+        || host == "youtu.be"
+        || host.ends_with(".youtube.com");
+    if !allowed {
+        return Err(DownloadError(format!(
+            "only YouTube Music URLs are supported (got host {host:?})"
+        )));
+    }
+    Ok(url.to_string())
+}
+
+/// Check one downloaded file: nonempty, within the 64 MB cap, supported
+/// audio magic bytes. Returns a short reason when invalid.
+fn check_downloaded_file(path: &Path) -> Result<(), String> {
+    let size = fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("cannot stat: {e}"))?;
+    if size == 0 {
+        return Err("empty file".into());
+    }
+    if size > MAX_STREAM_BYTES {
+        return Err(format!("oversized ({size} bytes, over 64 MB cap)"));
+    }
+    let mut head = [0u8; 12];
+    let mut f = fs::File::open(path).map_err(|e| format!("cannot read: {e}"))?;
+    let n = f.read(&mut head).map_err(|e| format!("cannot read: {e}"))?;
+    sniff_audio_kind(&head[..n])
+        .map(|_| ())
+        .ok_or_else(|| "unsupported audio container".to_string())
+}
+
+/// Download a single track or playlist URL to `folder` via `yt-dlp`.
+///
+/// Runs in the caller's thread — the GUI calls this from a worker.
+/// `log` receives progress lines. Setting `cancel` kills yt-dlp promptly.
+pub fn download_tracks(
+    url: &str,
+    folder: &Path,
+    log: &dyn Fn(&str),
+    cancel: &AtomicBool,
+) -> Result<Vec<PathBuf>, DownloadError> {
+    let url = validate_download_url(url)?;
     fs::create_dir_all(folder)
         .map_err(|e| DownloadError(format!("could not create {}: {e}", folder.display())))?;
-    let before: Vec<PathBuf> = list_existing(folder);
+    let before: Vec<(PathBuf, u64, std::time::SystemTime)> = snapshot(folder);
 
     let template = folder
         .join("%(title)s.%(ext)s")
         .to_string_lossy()
         .to_string();
+    let max_filesize = max_filesize_arg();
     let mut cmd = Command::new("yt-dlp");
-    cmd.args(["-f", YTDLP_FORMAT, "-o", &template, "--restrict-filenames"]);
+    cmd.args([
+        "-f",
+        YTDLP_FORMAT,
+        "-o",
+        &template,
+        "--restrict-filenames",
+        "--max-filesize",
+        &max_filesize,
+    ]);
     if !url.contains("list=") {
         cmd.arg("--no-playlist");
     }
-    cmd.arg(url);
+    cmd.arg("--").arg(&url);
     log(&format!("downloading: {url}"));
-    let out = cmd.output().map_err(|e| {
-        DownloadError(format!(
-            "yt-dlp is not installed; run: pip install -U yt-dlp ({e})"
-        ))
-    })?;
+    let out = run_with_timeout(&mut cmd, Duration::from_secs(3600), Some(cancel))
+        .map_err(|e| match e {
+            ProxyError::Extract(m) if m == "cancelled" => {
+                DownloadError("download cancelled".into())
+            }
+            other => DownloadError(other.to_string()),
+        })?;
+    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(DownloadError("download cancelled".into()));
+    }
     if !out.status.success() {
         let combined = String::from_utf8_lossy(&out.stderr).to_string()
             + &String::from_utf8_lossy(&out.stdout);
         let tail = combined
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .last()
+            .lines().rfind(|l| !l.trim().is_empty())
             .unwrap_or("unknown error");
-        return Err(DownloadError(format!("download failed: {tail}")));
+        // A partly failed playlist may still have produced valid files;
+        // fall through and report them instead of discarding success.
+        if list_existing(folder)
+            .iter()
+            .any(|p| is_new_or_changed(p, &before) && has_audio_suffix(p))
+        {
+            log(&format!("download finished with errors: {tail}"));
+        } else {
+            return Err(DownloadError(format!("download failed: {tail}")));
+        }
     }
 
     let mut downloaded = Vec::new();
+    let mut skipped = 0usize;
     for path in list_existing(folder) {
-        if before.iter().any(|b| same_path(b, &path)) {
+        if !is_new_or_changed(&path, &before) {
             continue;
         }
         if !has_audio_suffix(&path) {
             continue;
         }
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        if size > MAX_STREAM_BYTES {
-            log(&format!("skipping oversized file (>64 MB): {}", path.display()));
+        if let Err(reason) = check_downloaded_file(&path) {
+            log(&format!(
+                "skipping invalid file ({reason}): {}",
+                path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            skipped += 1;
             continue;
         }
         let mut final_path = unique_path(&sanitize_path(&path));
@@ -212,11 +297,39 @@ pub fn download_tracks(
     }
     downloaded.sort();
     if downloaded.is_empty() {
-        return Err(DownloadError(
-            "yt-dlp finished but no new audio files appeared in the folder".into(),
-        ));
+        return Err(DownloadError(format!(
+            "yt-dlp finished but no valid new audio files appeared in the folder ({skipped} invalid/oversized skipped)"
+        )));
     }
     Ok(downloaded)
+}
+
+fn snapshot(folder: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    for p in list_existing(folder) {
+        if let Ok(m) = fs::metadata(&p) {
+            let modified = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((p, m.len(), modified));
+        }
+    }
+    out
+}
+
+fn is_new_or_changed(
+    path: &Path,
+    before: &[(PathBuf, u64, std::time::SystemTime)],
+) -> bool {
+    let prior = before.iter().find(|(b, _, _)| same_path(b, path));
+    match prior {
+        None => true,
+        Some((_, size, modified)) => match fs::metadata(path) {
+            Ok(m) => {
+                m.len() != *size
+                    || m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH) != *modified
+            }
+            Err(_) => false,
+        },
+    }
 }
 
 fn list_existing(folder: &Path) -> Vec<PathBuf> {
@@ -278,6 +391,42 @@ mod tests {
         );
         let p2 = sanitize_path(Path::new("A|B.MP3"));
         assert_eq!(p2.file_name().unwrap().to_string_lossy(), "A B.mp3");
+    }
+
+    #[test]
+    fn download_url_validation() {
+        assert!(validate_download_url("https://music.youtube.com/watch?v=abc").is_ok());
+        assert!(validate_download_url("https://music.youtube.com/playlist?list=PLx").is_ok());
+        assert!(validate_download_url("https://www.youtube.com/watch?v=abc").is_ok());
+        assert!(validate_download_url("https://youtu.be/abc123").is_ok());
+        assert!(validate_download_url("--exec=calc").is_err());
+        assert!(validate_download_url("-U").is_err());
+        assert!(validate_download_url("http://music.youtube.com/watch?v=x").is_err());
+        assert!(validate_download_url("https://127.0.0.1/admin").is_err());
+        assert!(validate_download_url("https://evil-youtube.com/x").is_err());
+        assert!(validate_download_url("https://youtube.com.evil.com/x").is_err());
+        assert!(validate_download_url("").is_err());
+        assert!(validate_download_url("https://user@music.youtube.com/x").is_err());
+        assert!(validate_download_url("https://music.youtube.com/wa tch").is_err());
+    }
+
+    #[test]
+    fn downloaded_file_magic_and_size_checks() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm3ds-dl-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.webm");
+        fs::write(&good, b"\x1a\x45\xdf\xa3rest").unwrap();
+        assert!(check_downloaded_file(&good).is_ok());
+        let bad = dir.join("bad.mp3");
+        fs::write(&bad, b"<html>nope</html>").unwrap();
+        assert!(check_downloaded_file(&bad).is_err());
+        let empty = dir.join("empty.mp3");
+        fs::write(&empty, b"").unwrap();
+        assert!(check_downloaded_file(&empty).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -190,9 +190,23 @@ pub fn apply_visuals(ctx: &egui::Context, theme_name: &str) -> &'static ThemePal
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(SPACING_ITEM, SPACING_ITEM);
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(FONT_SIZE_BODY),
+    );
     ctx.set_style(style);
 
     p
+}
+
+/// Inner-panel rounding that follows the active theme (Vista glossy 6px,
+/// Metro square 2px) instead of a hardcoded radius.
+pub fn inner_rounding(p: &ThemePalette) -> Rounding {
+    if p.name == "win_vista" {
+        Rounding::same(6.0)
+    } else {
+        Rounding::same(2.0)
+    }
 }
 
 /// Framed glass card container for grouping controls within each tab.
@@ -216,6 +230,17 @@ pub fn accent_button(
     icon_name: Option<&str>,
     label: &str,
 ) -> egui::Response {
+    accent_button_enabled(ui, p, icon_name, label, true)
+}
+
+/// Accent button with an enabled flag (dimmed + non-interactive when off).
+pub fn accent_button_enabled(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon_name: Option<&str>,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     let mut btn = match icon_name {
         Some(name) => egui::Button::image_and_text(
             Image::new(icon_image(name)).fit_to_exact_size(Vec2::splat(18.0)),
@@ -231,7 +256,7 @@ pub fn accent_button(
         } else {
             Rounding::same(2.0)
         });
-    ui.add(btn)
+    ui.add_enabled(enabled, btn)
 }
 
 /// Render the top Aurora glass (Win Vista) or flat Metro header banner.
@@ -421,8 +446,8 @@ mod tests {
         assert_eq!(palette_for("metro").name, "metro");
         assert_eq!(palette_for("unknown").name, "win_vista");
         assert_ne!(WIN_VISTA.window_background, METRO.window_background);
-        assert!(!WIN_VISTA.is_dark);
-        assert!(METRO.is_dark);
+        assert!(!palette_for("win_vista").is_dark);
+        assert!(palette_for("metro").is_dark);
     }
 
     #[test]

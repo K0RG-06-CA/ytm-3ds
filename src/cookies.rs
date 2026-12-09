@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::generate_proxy_token;
+use crate::proxy::run_with_timeout;
 
 /// Auth cookie names the 3DS client / Innertube layer needs (spec list).
 pub const ALLOWED_COOKIE_NAMES: [&str; 13] = [
@@ -64,6 +65,15 @@ pub fn is_allowed_cookie_name(name: &str) -> bool {
     ALLOWED_COOKIE_NAMES.contains(&name)
 }
 
+/// A cookie value is safe to emit raw only when it cannot break out of
+/// its `name=value` pair (no separators, whitespace, or controls).
+fn is_safe_cookie_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c != ';' && !c.is_whitespace() && !c.is_control())
+}
+
 /// Filter to allowed auth cookies and render `name=value; ...`.
 ///
 /// Order follows [`ALLOWED_COOKIE_NAMES`] so the 64 KB cap drops the
@@ -71,11 +81,12 @@ pub fn is_allowed_cookie_name(name: &str) -> bool {
 pub fn build_cookie_header(cookies: &[Cookie]) -> String {
     let mut by_name: Vec<(&str, &str)> = Vec::new();
     for c in cookies {
-        if is_allowed_cookie_name(&c.name) && is_allowed_domain(&c.domain) {
-            if !by_name.iter().any(|(n, _)| *n == c.name.as_str()) {
+        if is_allowed_cookie_name(&c.name)
+            && is_allowed_domain(&c.domain)
+            && is_safe_cookie_value(&c.value)
+            && !by_name.iter().any(|(n, _)| *n == c.name.as_str()) {
                 by_name.push((c.name.as_str(), c.value.as_str()));
             }
-        }
     }
     let mut parts: Vec<String> = Vec::new();
     let mut size = 0usize;
@@ -137,15 +148,40 @@ pub fn load_cookies_txt(path: &Path) -> Result<String, CookieError> {
     Ok(build_cookie_header(&parse_cookies_txt(&text)))
 }
 
+fn fresh_cookie_temp_dir() -> Result<PathBuf, CookieError> {
+    for _ in 0..8 {
+        let dir = std::env::temp_dir().join(format!(
+            "ytm3ds-cookies-{}-{}",
+            std::process::id(),
+            &generate_proxy_token()[..8]
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CookieError(format!(
+                    "could not create temp dir: {e}"
+                )))
+            }
+        }
+    }
+    Err(CookieError(
+        "could not create a fresh temp dir for cookies".into(),
+    ))
+}
+
+fn remove_cookie_temp_dir(dir: &Path) -> Result<(), CookieError> {
+    std::fs::remove_dir_all(dir).map_err(|e| {
+        CookieError(format!(
+            "could not remove cookie temp dir {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 /// Extract via `yt-dlp --cookies-from-browser <source>` into a temp file.
 pub fn browser_cookie_header(source: &str) -> Result<String, CookieError> {
-    let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
-        "ytm3ds-cookies-{}-{}",
-        std::process::id(),
-        &generate_proxy_token()[..8]
-    ));
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| CookieError(format!("could not create temp dir: {e}")))?;
+    let tmp_dir = fresh_cookie_temp_dir()?;
     let cookies_file = tmp_dir.join("cookies.txt");
     let argv: Vec<String> = vec![
         "--cookies-from-browser".into(),
@@ -156,40 +192,52 @@ pub fn browser_cookie_header(source: &str) -> Result<String, CookieError> {
         "--no-warnings".into(),
         "https://music.youtube.com/".into(),
     ];
-    let result = Command::new("yt-dlp").args(argv).output();
-    let (header, err) = match result {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args(argv);
+    let result = run_with_timeout(&mut cmd, std::time::Duration::from_secs(60), None);
+    match result {
+        Err(e) => {
+            let _ = remove_cookie_temp_dir(&tmp_dir);
+            Err(CookieError(format!(
+                "could not read {source} cookies: {e}"
+            )))
+        }
         Ok(out) => {
-            if cookies_file.is_file() {
-                match std::fs::read_to_string(&cookies_file) {
-                    Ok(text) => (build_cookie_header(&parse_cookies_txt(&text)), None),
-                    Err(e) => (
-                        String::new(),
-                        Some(format!("could not read {source} cookies: {e}")),
-                    ),
+            let combined = String::from_utf8_lossy(&out.stderr).to_string()
+                + &String::from_utf8_lossy(&out.stdout);
+            let tail = combined
+                .lines().rfind(|l| !l.trim().is_empty())
+                .unwrap_or("yt-dlp produced no cookies file")
+                .to_string();
+            if !out.status.success() {
+                let _ = remove_cookie_temp_dir(&tmp_dir);
+                return Err(CookieError(format!(
+                    "could not read {source} cookies (exit {}): {tail}",
+                    out.status.code().unwrap_or(-1)
+                )));
+            }
+            if !cookies_file.is_file() {
+                let _ = remove_cookie_temp_dir(&tmp_dir);
+                return Err(CookieError(format!(
+                    "could not read {source} cookies: {tail}"
+                )));
+            }
+            match std::fs::read_to_string(&cookies_file) {
+                Ok(text) => {
+                    let header = build_cookie_header(&parse_cookies_txt(&text));
+                    // Auth cookies must not linger in temp storage on
+                    // the success path; report cleanup failure.
+                    remove_cookie_temp_dir(&tmp_dir)?;
+                    Ok(header)
                 }
-            } else {
-                let combined = String::from_utf8_lossy(&out.stderr).to_string()
-                    + &String::from_utf8_lossy(&out.stdout);
-                let tail = combined
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .last()
-                    .unwrap_or("yt-dlp produced no cookies file")
-                    .to_string();
-                (String::new(), Some(format!("could not read {source} cookies: {tail}")))
+                Err(e) => {
+                    let _ = remove_cookie_temp_dir(&tmp_dir);
+                    Err(CookieError(format!(
+                        "could not read {source} cookies: {e}"
+                    )))
+                }
             }
         }
-        Err(e) => (
-            String::new(),
-            Some(format!(
-                "yt-dlp is not installed (needed for {source} cookies): {e}; run: pip install -U yt-dlp"
-            )),
-        ),
-    };
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    match err {
-        Some(e) => Err(CookieError(e)),
-        None => Ok(header),
     }
 }
 
@@ -315,6 +363,24 @@ music.youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-3PAPISID\tsecure-value\n\
         assert!(header.starts_with("SAPISID="), "{header}");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load_cookies_txt(&path).is_err());
+    }
+
+    #[test]
+    fn unsafe_cookie_values_dropped() {
+        for bad in ["x; SID=evil", "a b", "a\tb", "a\rb", "line\nbreak", ""] {
+            let header = build_cookie_header(&[Cookie {
+                domain: ".youtube.com".into(),
+                name: "SID".into(),
+                value: bad.to_string(),
+            }]);
+            assert!(header.is_empty(), "value {bad:?} must be dropped, got {header:?}");
+        }
+        let ok = build_cookie_header(&[Cookie {
+            domain: ".youtube.com".into(),
+            name: "SAPISID".into(),
+            value: "abc-DEF_123".into(),
+        }]);
+        assert_eq!(ok, "SAPISID=abc-DEF_123");
     }
 
     #[test]

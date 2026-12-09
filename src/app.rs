@@ -5,9 +5,12 @@
 //! worker threads communicating over an `mpsc` channel so the UI never freezes.
 
 use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use eframe::egui;
 
@@ -30,11 +33,16 @@ enum Tab {
 }
 
 enum WorkerMsg {
+    /// Transient progress line (informational; never decides final state).
     Status(String),
     ProxyLog(String),
-    YtDlpVersion(String),
-    Tracks(Vec<PathBuf>),
-    ConnectResult { ok: bool, message: String },
+    YtDlpVersion { gen: u64, version: String },
+    Tracks { gen: u64, tracks: Vec<PathBuf> },
+    ConnectResult { gen: u64, ok: bool, message: String },
+    DownloadDone { gen: u64, ok: bool, message: String },
+    LanIp(String),
+    CacheSize(u64),
+    CacheCleared { freed: u64 },
 }
 
 pub struct CompanionApp {
@@ -54,11 +62,28 @@ pub struct CompanionApp {
     download_url: String,
     tracks: Vec<PathBuf>,
     selected_track: usize,
+    selected_path: Option<PathBuf>,
     player: PreviewPlayer,
     volume: f32,
-    tx: Sender<WorkerMsg>,
+    tx: SyncSender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
     ytdlp_version: String,
+    cache_size: Option<u64>,
+    // Single-flight worker state (busy flags + generation ids).
+    workers: Vec<JoinHandle<()>>,
+    cancel: Arc<AtomicBool>,
+    dropped_counter: Arc<AtomicUsize>,
+    gen_counter: u64,
+    connect_gen: u64,
+    download_gen: u64,
+    scan_gen: u64,
+    ytdlp_gen: u64,
+    busy_connect: bool,
+    busy_download: bool,
+    busy_scan: bool,
+    busy_ytdlp: bool,
+    busy_cache: bool,
+    busy_lan: bool,
 }
 
 impl CompanionApp {
@@ -66,12 +91,17 @@ impl CompanionApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         let config = load_config(None);
-        let (tx, rx) = channel::<WorkerMsg>();
+        let (tx, rx) = sync_channel::<WorkerMsg>(1024);
         let cache_dir = config.cache_dir();
 
+        let dropped_counter = Arc::new(AtomicUsize::new(0));
         let log_tx = tx.clone();
+        let dropped_cb = dropped_counter.clone();
         let proxy_log_cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
-            let _ = log_tx.send(WorkerMsg::ProxyLog(line.to_string()));
+            // Never block the proxy thread on a full queue: drop + count.
+            if log_tx.try_send(WorkerMsg::ProxyLog(line.to_string())).is_err() {
+                dropped_cb.fetch_add(1, Ordering::SeqCst);
+            }
         });
 
         let port_input = config.port.to_string();
@@ -83,12 +113,18 @@ impl CompanionApp {
             Some(proxy_log_cb),
             None,
         );
-        let lan_ip = detect_lan_ip();
+        // Placeholder until async detection returns (never block first frame).
+        let lan_ip = if crate::network::is_valid_ipv4(&config.lan_ip) {
+            config.lan_ip.clone()
+        } else {
+            "127.0.0.1".to_string()
+        };
 
-        let app = Self {
+        let mut app = Self {
             download_url: String::new(),
             tracks: Vec::new(),
             selected_track: 0,
+            selected_path: None,
             player: PreviewPlayer::new(),
             volume: 0.8,
             config,
@@ -107,10 +143,27 @@ impl CompanionApp {
             tx,
             rx,
             ytdlp_version: "checking...".into(),
+            cache_size: None,
+            workers: Vec::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            dropped_counter,
+            gen_counter: 0,
+            connect_gen: 0,
+            download_gen: 0,
+            scan_gen: 0,
+            ytdlp_gen: 0,
+            busy_connect: false,
+            busy_download: false,
+            busy_scan: false,
+            busy_ytdlp: false,
+            busy_cache: false,
+            busy_lan: false,
         };
 
         app.spawn_ytdlp_version_check();
         app.spawn_refresh_tracks();
+        app.spawn_lan_detect();
+        app.spawn_cache_size();
         app
     }
 
@@ -118,9 +171,27 @@ impl CompanionApp {
         self.proxy.proxy_url(&self.lan_ip)
     }
 
-    fn save_config(&mut self) {
+    /// Persist config; on failure surface a visible error status.
+    /// Returns true only when the save succeeded.
+    fn save_config(&mut self) -> bool {
         self.config.port = self.proxy.port;
-        let _ = self.config.save();
+        match self.config.save() {
+            Ok(_) => true,
+            Err(e) => {
+                self.status_is_error = true;
+                self.status = format!("Could not save settings: {e}");
+                false
+            }
+        }
+    }
+
+    fn next_gen(&mut self) -> u64 {
+        self.gen_counter += 1;
+        self.gen_counter
+    }
+
+    fn track_worker(&mut self, handle: JoinHandle<()>) {
+        self.workers.push(handle);
     }
 
     fn push_log(&mut self, line: String) {
@@ -130,27 +201,96 @@ impl CompanionApp {
         self.proxy_logs.push_back(line);
     }
 
-    fn spawn_ytdlp_version_check(&self) {
+    fn spawn_ytdlp_version_check(&mut self) {
+        if self.busy_ytdlp {
+            return;
+        }
+        let gen = self.next_gen();
+        self.ytdlp_gen = gen;
+        self.busy_ytdlp = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let version = get_yt_dlp_version();
-            let _ = tx.send(WorkerMsg::YtDlpVersion(version));
+        let handle = std::thread::spawn(move || {
+            let version = catch_unwind(AssertUnwindSafe(get_yt_dlp_version))
+                .unwrap_or_else(|_| "unknown (worker error)".to_string());
+            let _ = tx.send(WorkerMsg::YtDlpVersion { gen, version });
         });
+        self.track_worker(handle);
     }
 
-    fn spawn_refresh_tracks(&self) {
+    fn spawn_refresh_tracks(&mut self) {
+        if self.busy_scan {
+            return;
+        }
         let folder_str = self.config.download_folder.trim().to_string();
         if folder_str.is_empty() {
             return;
         }
+        let gen = self.next_gen();
+        self.scan_gen = gen;
+        self.busy_scan = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let tracks = list_audio_files(&PathBuf::from(folder_str));
-            let _ = tx.send(WorkerMsg::Tracks(tracks));
+        let handle = std::thread::spawn(move || {
+            let tracks = catch_unwind(AssertUnwindSafe(|| {
+                list_audio_files(&PathBuf::from(folder_str))
+            }))
+            .unwrap_or_default();
+            let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
         });
+        self.track_worker(handle);
     }
 
-    fn spawn_connect(&self) {
+    fn spawn_lan_detect(&mut self) {
+        if self.busy_lan {
+            return;
+        }
+        self.busy_lan = true;
+        let tx = self.tx.clone();
+        let handle = std::thread::spawn(move || {
+            let ip = catch_unwind(AssertUnwindSafe(detect_lan_ip))
+                .unwrap_or_else(|_| "127.0.0.1".to_string());
+            let _ = tx.send(WorkerMsg::LanIp(ip));
+        });
+        self.track_worker(handle);
+    }
+
+    fn spawn_cache_size(&mut self) {
+        if self.busy_cache {
+            return;
+        }
+        self.busy_cache = true;
+        let tx = self.tx.clone();
+        let extractor = self.proxy.extractor.clone();
+        let handle = std::thread::spawn(move || {
+            let size = catch_unwind(AssertUnwindSafe(|| extractor.cache_size_bytes()))
+                .unwrap_or(0);
+            let _ = tx.send(WorkerMsg::CacheSize(size));
+        });
+        self.track_worker(handle);
+    }
+
+    fn spawn_clear_cache(&mut self) {
+        if self.busy_cache {
+            return;
+        }
+        self.busy_cache = true;
+        let tx = self.tx.clone();
+        let extractor = self.proxy.extractor.clone();
+        let handle = std::thread::spawn(move || {
+            let freed = catch_unwind(AssertUnwindSafe(|| extractor.clear_cache()))
+                .unwrap_or(0);
+            let _ = tx.send(WorkerMsg::CacheCleared { freed });
+            let _ = tx.send(WorkerMsg::CacheSize(0));
+        });
+        self.track_worker(handle);
+    }
+
+    fn spawn_connect(&mut self) {
+        if self.busy_connect {
+            return;
+        }
+        let gen = self.next_gen();
+        self.connect_gen = gen;
+        self.busy_connect = true;
         let tx = self.tx.clone();
         let ip = self.config.last_3ds_ip.clone();
         let pin = self.pin.clone();
@@ -160,96 +300,182 @@ impl CompanionApp {
         let include_cookies = self.config.include_cookies;
         let source = self.config.cookie_source.clone();
         let cookies_path = self.cookies_txt_path.clone();
-        std::thread::spawn(move || {
-            let mut cookies = String::new();
-            if include_cookies {
-                let path = if cookies_path.trim().is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(cookies_path.trim()))
-                };
-                match extract_cookie_header(&source, path.as_deref()) {
-                    Ok(h) => cookies = h,
-                    Err(e) => {
-                        let _ = tx.send(WorkerMsg::ConnectResult {
-                            ok: false,
-                            message: format!("Cookie extraction failed: {e}"),
-                        });
-                        return;
+        let handle = std::thread::spawn(move || {
+            let work = AssertUnwindSafe(move || {
+                let mut cookies = String::new();
+                if include_cookies {
+                    let path = if cookies_path.trim().is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(cookies_path.trim()))
+                    };
+                    match extract_cookie_header(&source, path.as_deref()) {
+                        Ok(h) => cookies = h,
+                        Err(e) => {
+                            return (false, format!("Cookie extraction failed: {e}"));
+                        }
                     }
                 }
-            }
-            let result = send_connect(
-                &ip,
-                &pin,
-                &proxy_url,
-                &token,
-                &cookies,
-                include_proxy,
-                include_cookies,
-            );
-            let _ = tx.send(WorkerMsg::ConnectResult {
-                ok: result.ok,
-                message: result.message,
+                let result = send_connect(
+                    &ip,
+                    &pin,
+                    &proxy_url,
+                    &token,
+                    &cookies,
+                    include_proxy,
+                    include_cookies,
+                );
+                (result.ok, result.message)
             });
+            match catch_unwind(work) {
+                Ok((ok, message)) => {
+                    let _ = tx.send(WorkerMsg::ConnectResult { gen, ok, message });
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::ConnectResult {
+                        gen,
+                        ok: false,
+                        message: "connect worker failed unexpectedly".into(),
+                    });
+                }
+            }
         });
+        self.track_worker(handle);
     }
 
-    fn spawn_download(&self) {
+    fn spawn_download(&mut self) {
+        if self.busy_download {
+            return;
+        }
+        let gen = self.next_gen();
+        self.download_gen = gen;
+        self.busy_download = true;
         let tx = self.tx.clone();
         let url = self.download_url.clone();
         let folder = PathBuf::from(self.config.download_folder.trim());
-        std::thread::spawn(move || {
+        let cancel = self.cancel.clone();
+        let handle = std::thread::spawn(move || {
             let tx_log = tx.clone();
             let log = move |line: &str| {
-                let _ = tx_log.send(WorkerMsg::Status(line.to_string()));
+                // Progress lines are droppable; terminal results use send().
+                let _ = tx_log.try_send(WorkerMsg::Status(line.to_string()));
             };
-            match download_tracks(&url, &folder, &log) {
-                Ok(paths) => {
-                    let _ = tx.send(WorkerMsg::Status(format!(
-                        "Downloaded {} track(s) to {}",
-                        paths.len(),
-                        folder.display()
-                    )));
-                    let _ = tx.send(WorkerMsg::Tracks(list_audio_files(&folder)));
+            let work = AssertUnwindSafe(|| download_tracks(&url, &folder, &log, &cancel));
+            match catch_unwind(work) {
+                Ok(Ok(paths)) => {
+                    let _ = tx.send(WorkerMsg::DownloadDone {
+                        gen,
+                        ok: true,
+                        message: format!(
+                            "Downloaded {} track(s) to {}",
+                            paths.len(),
+                            folder.display()
+                        ),
+                    });
+                    let tracks = list_audio_files(&folder);
+                    let _ = tx.send(WorkerMsg::Tracks { gen, tracks });
                 }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::Status(format!("Download failed: {e}")));
+                Ok(Err(e)) => {
+                    let _ = tx.send(WorkerMsg::DownloadDone {
+                        gen,
+                        ok: false,
+                        message: format!("Download failed: {e}"),
+                    });
+                }
+                Err(_) => {
+                    let _ = tx.send(WorkerMsg::DownloadDone {
+                        gen,
+                        ok: false,
+                        message: "Download failed: worker crashed".into(),
+                    });
                 }
             }
         });
+        self.track_worker(handle);
     }
 
-    fn spawn_ytdlp_update(&self) {
+    fn spawn_ytdlp_update(&mut self) {
+        if self.busy_ytdlp {
+            return;
+        }
+        let gen = self.next_gen();
+        self.ytdlp_gen = gen;
+        self.busy_ytdlp = true;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let msg = update_yt_dlp();
+        let cancel = self.cancel.clone();
+        let handle = std::thread::spawn(move || {
+            let msg = catch_unwind(AssertUnwindSafe(|| update_yt_dlp(Some(&cancel))))
+                .unwrap_or_else(|_| "yt-dlp update worker failed".to_string());
             let ver = get_yt_dlp_version();
-            let _ = tx.send(WorkerMsg::YtDlpVersion(ver));
             let _ = tx.send(WorkerMsg::ProxyLog(format!("yt-dlp update: {msg}")));
+            let _ = tx.send(WorkerMsg::YtDlpVersion { gen, version: ver });
             let _ = tx.send(WorkerMsg::Status(format!("yt-dlp update: {msg}")));
         });
+        self.track_worker(handle);
     }
 
     fn drain_worker(&mut self) {
-        while let Ok(msg) = self.rx.try_recv() {
+        // Surface dropped proxy-log count once per frame.
+        let dropped = self.dropped_counter.swap(0, Ordering::SeqCst);
+        if dropped > 0 {
+            self.push_log(format!("({dropped} subsequent log lines dropped)"));
+        }
+        // Reap finished workers so the handle list stays small.
+        self.workers.retain(|h| !h.is_finished());
+        // Cap per-frame work so a flooded queue cannot freeze the UI.
+        for _ in 0..256 {
+            let Ok(msg) = self.rx.try_recv() else { break };
             match msg {
                 WorkerMsg::Status(s) => {
-                    self.status_is_error = s.to_ascii_lowercase().contains("failed")
-                        || s.to_ascii_lowercase().contains("error");
-                    self.status = s;
+                    // Progress/info only; terminal outcomes set the flag.
+                    if !self.status_is_error {
+                        self.status = s;
+                    }
                 }
                 WorkerMsg::ProxyLog(line) => self.push_log(line),
-                WorkerMsg::YtDlpVersion(v) => self.ytdlp_version = v,
-                WorkerMsg::Tracks(t) => {
-                    self.tracks = t;
+                WorkerMsg::YtDlpVersion { gen, version } => {
+                    if gen == self.ytdlp_gen {
+                        self.ytdlp_version = version;
+                        self.busy_ytdlp = false;
+                    }
+                }
+                WorkerMsg::Tracks { gen, tracks } => {
+                    let is_scan = gen == self.scan_gen && self.busy_scan;
+                    let is_download = gen == self.download_gen && self.busy_download;
+                    if !is_scan && !is_download {
+                        continue; // stale scan/download result
+                    }
+                    if is_scan {
+                        self.busy_scan = false;
+                    }
+                    let was_playing = self.player.current().map(|p| p.to_path_buf());
+                    let prev_selected = self.selected_path.clone();
+                    self.tracks = tracks;
+                    if let Some(prev) = &prev_selected {
+                        if let Some(i) = self.tracks.iter().position(|p| p == prev) {
+                            self.selected_track = i;
+                        }
+                    }
                     if self.selected_track >= self.tracks.len() {
                         self.selected_track = 0;
                     }
+                    self.selected_path = self.tracks.get(self.selected_track).cloned();
                     self.player
                         .set_tracks(self.tracks.clone(), self.selected_track);
+                    if let Some(playing) = was_playing {
+                        if !self.tracks.contains(&playing) {
+                            self.status_is_error = true;
+                            self.status =
+                                "Playing track was removed from the folder; playback stopped."
+                                    .into();
+                        }
+                    }
                 }
-                WorkerMsg::ConnectResult { ok, message } => {
+                WorkerMsg::ConnectResult { gen, ok, message } => {
+                    if gen != self.connect_gen {
+                        continue;
+                    }
+                    self.busy_connect = false;
                     self.connect_ok = Some(ok);
                     self.connect_status = message.clone();
                     self.status_is_error = !ok;
@@ -258,6 +484,33 @@ impl CompanionApp {
                     } else {
                         format!("Connect failed: {message}")
                     };
+                }
+                WorkerMsg::DownloadDone { gen, ok, message } => {
+                    if gen != self.download_gen {
+                        continue;
+                    }
+                    self.busy_download = false;
+                    self.status_is_error = !ok;
+                    self.status = message;
+                    if ok {
+                        self.spawn_cache_size();
+                    }
+                }
+                WorkerMsg::LanIp(ip) => {
+                    self.busy_lan = false;
+                    self.lan_ip = ip.clone();
+                    self.config.lan_ip = ip;
+                    self.save_config();
+                }
+                WorkerMsg::CacheSize(size) => {
+                    self.cache_size = Some(size);
+                    self.busy_cache = false;
+                }
+                WorkerMsg::CacheCleared { freed } => {
+                    let msg = format!("Cache cleared ({freed} bytes freed).");
+                    self.push_log(msg.clone());
+                    self.status_is_error = false;
+                    self.status = msg;
                 }
             }
         }
@@ -275,6 +528,13 @@ impl CompanionApp {
     fn apply_port_input(&mut self) -> bool {
         match self.port_input.trim().parse::<u16>() {
             Ok(p) if p > 0 => {
+                if self.proxy.is_running() && p != self.proxy.bound_port() {
+                    self.status_is_error = true;
+                    self.status =
+                        "Proxy is running: stop it before changing the port.".into();
+                    self.port_input = self.proxy.bound_port().to_string();
+                    return false;
+                }
                 self.proxy.port = p;
                 self.config.port = p;
                 self.save_config();
@@ -292,6 +552,7 @@ impl CompanionApp {
 impl eframe::App for CompanionApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker();
+        self.player.poll();
         let p = theme::apply_visuals(ctx, &self.config.ui_theme);
 
         // Top Aurora / Metro header banner
@@ -364,9 +625,15 @@ impl eframe::App for CompanionApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Cancel in-flight workers first so subprocesses die promptly,
+        // then join them before saving (bounded by worker deadlines).
+        self.cancel.store(true, Ordering::SeqCst);
         self.player.stop();
         if self.proxy.is_running() {
             self.proxy.stop();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
         }
         self.save_config();
     }
@@ -421,7 +688,7 @@ impl CompanionApp {
                     "Stopped".to_string()
                 };
                 let status_color = if running { p.success } else { p.muted_text };
-                ui.label(egui::RichText::new("Status:").strong());
+                ui.label(egui::RichText::new("Status:").color(p.text).strong());
                 ui.label(egui::RichText::new(status_text).color(status_color).strong());
 
                 ui.add_space(10.0);
@@ -431,8 +698,8 @@ impl CompanionApp {
                         self.status_is_error = false;
                         self.status = format!("Proxy stopped on {}", self.proxy_url());
                     }
-                } else if theme::accent_button(ui, p, Some("proxy"), "Start Proxy").clicked() {
-                    if self.apply_port_input() {
+                } else if theme::accent_button(ui, p, Some("proxy"), "Start Proxy").clicked()
+                    && self.apply_port_input() {
                         match self.proxy.start() {
                             Ok(()) => {
                                 self.status_is_error = false;
@@ -444,7 +711,6 @@ impl CompanionApp {
                             }
                         }
                     }
-                }
             });
 
             ui.add_space(8.0);
@@ -453,7 +719,9 @@ impl CompanionApp {
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Port");
-                    let port_resp = ui.add(
+                    let port_locked = self.proxy.is_running();
+                    let port_resp = ui.add_enabled(
+                        !port_locked,
                         egui::TextEdit::singleline(&mut self.port_input).desired_width(90.0),
                     );
                     if port_resp.lost_focus() {
@@ -467,9 +735,23 @@ impl CompanionApp {
                     ui.end_row();
 
                     ui.label("LAN IPv4");
-                    ui.add(egui::TextEdit::singleline(&mut self.lan_ip).desired_width(180.0));
-                    if ui.button("Re-detect").clicked() {
-                        self.lan_ip = detect_lan_ip();
+                    let lan_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.lan_ip).desired_width(180.0),
+                    );
+                    if lan_resp.lost_focus() {
+                        if crate::network::is_valid_ipv4(&self.lan_ip) {
+                            self.config.lan_ip = self.lan_ip.clone();
+                            self.save_config();
+                        } else {
+                            self.status_is_error = true;
+                            self.status = "LAN IPv4 must be a valid IPv4 address.".into();
+                        }
+                    }
+                    if ui
+                        .add_enabled(!self.busy_lan, egui::Button::new("Re-detect"))
+                        .clicked()
+                    {
+                        self.spawn_lan_detect();
                     }
                     ui.end_row();
 
@@ -498,12 +780,14 @@ impl CompanionApp {
                         if ui.button("Regenerate").clicked() {
                             let new_token = self.config.regenerate_token();
                             self.proxy.token = new_token.to_string();
-                            self.save_config();
-                            self.push_log(
-                                "Proxy token regenerated — reconnect the 3DS to apply.".into(),
-                            );
-                            self.status_is_error = false;
-                            self.status = "New proxy token generated and saved.".into();
+                            if self.save_config() {
+                                self.push_log(
+                                    "Proxy token regenerated — reconnect the 3DS to apply."
+                                        .into(),
+                                );
+                                self.status_is_error = false;
+                                self.status = "New proxy token generated and saved.".into();
+                            }
                         }
                     });
                     ui.end_row();
@@ -511,22 +795,36 @@ impl CompanionApp {
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let mb = self.proxy.cache_size_bytes() as f64 / (1024.0 * 1024.0);
-                ui.label(format!("Cache: {mb:.1} MB"));
-                if ui.button("Clear Cache").clicked() {
-                    let freed = self.proxy.clear_cache();
-                    let msg = format!("Cache cleared ({freed} bytes freed).");
-                    self.push_log(msg.clone());
+                match self.cache_size {
+                    Some(bytes) => {
+                        let mb = bytes as f64 / (1024.0 * 1024.0);
+                        ui.label(format!("Cache: {mb:.1} MB"));
+                    }
+                    None => {
+                        ui.label("Cache: ...");
+                    }
+                }
+                if ui
+                    .add_enabled(!self.busy_cache, egui::Button::new("Clear Cache"))
+                    .clicked()
+                {
+                    self.spawn_clear_cache();
                     self.status_is_error = false;
-                    self.status = msg;
+                    self.status = "Clearing cache in background...".into();
                 }
                 ui.separator();
-                if ui.button("Update yt-dlp").clicked() {
+                if ui
+                    .add_enabled(!self.busy_ytdlp, egui::Button::new("Update yt-dlp"))
+                    .clicked()
+                {
                     self.spawn_ytdlp_update();
                     self.status_is_error = false;
                     self.status = "Updating yt-dlp in background...".into();
                 }
-                if ui.button("Check yt-dlp").clicked() {
+                if ui
+                    .add_enabled(!self.busy_ytdlp, egui::Button::new("Check yt-dlp"))
+                    .clicked()
+                {
                     self.ytdlp_version = "checking...".into();
                     self.spawn_ytdlp_version_check();
                 }
@@ -540,7 +838,7 @@ impl CompanionApp {
             egui::Frame::none()
                 .fill(p.log_background)
                 .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .rounding(egui::Rounding::same(4.0))
+                .rounding(theme::inner_rounding(p))
                 .inner_margin(egui::Margin::same(8.0))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -596,7 +894,12 @@ impl CompanionApp {
                         )
                         .lost_focus()
                     {
-                        self.save_config();
+                        if crate::network::is_valid_ipv4(&self.config.last_3ds_ip) {
+                            self.save_config();
+                        } else {
+                            self.status_is_error = true;
+                            self.status = "3DS IP must be a valid IPv4 address.".into();
+                        }
                     }
                     ui.label(
                         egui::RichText::new("Shown on the 3DS screen")
@@ -675,11 +978,31 @@ impl CompanionApp {
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if theme::accent_button(ui, p, Some("connect"), "Connect 3DS").clicked() {
-                    self.save_config();
-                    self.connect_ok = None;
-                    self.connect_status = "Connecting to 3DS...".into();
-                    self.spawn_connect();
+                if theme::accent_button_enabled(
+                    ui,
+                    p,
+                    Some("connect"),
+                    "Connect 3DS",
+                    !self.busy_connect,
+                )
+                .clicked()
+                {
+                    if !crate::network::is_valid_ipv4(&self.config.last_3ds_ip) {
+                        self.status_is_error = true;
+                        self.status = "Enter a valid 3DS IP address first.".into();
+                    } else if !crate::network::is_private_lan_ipv4(&self.config.last_3ds_ip) {
+                        self.status_is_error = true;
+                        self.status =
+                            "3DS IP must be a private LAN address (e.g. 192.168.x.x).".into();
+                    } else if !crate::connect3ds::is_valid_pin(&self.pin) {
+                        self.status_is_error = true;
+                        self.status = "PIN must be exactly 6 digits.".into();
+                    } else {
+                        self.save_config();
+                        self.connect_ok = None;
+                        self.connect_status = "Connecting to 3DS...".into();
+                        self.spawn_connect();
+                    }
                 }
                 if !self.connect_status.is_empty() {
                     let color = match self.connect_ok {
@@ -721,7 +1044,15 @@ impl CompanionApp {
                             .desired_width(380.0)
                             .hint_text("https://music.youtube.com/playlist?list=..."),
                     );
-                    if theme::accent_button(ui, p, Some("download"), "Download").clicked() {
+                    if theme::accent_button_enabled(
+                        ui,
+                        p,
+                        Some("download"),
+                        "Download",
+                        !self.busy_download,
+                    )
+                    .clicked()
+                    {
                         self.save_config();
                         if self.download_url.trim().is_empty() {
                             self.status_is_error = true;
@@ -748,7 +1079,10 @@ impl CompanionApp {
                     {
                         self.save_config();
                     }
-                    if ui.button("Refresh Tracks").clicked() {
+                    if ui
+                        .add_enabled(!self.busy_scan, egui::Button::new("Refresh Tracks"))
+                        .clicked()
+                    {
                         self.save_config();
                         self.spawn_refresh_tracks();
                     }
@@ -768,7 +1102,7 @@ impl CompanionApp {
             egui::Frame::none()
                 .fill(p.log_background)
                 .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .rounding(egui::Rounding::same(4.0))
+                .rounding(theme::inner_rounding(p))
                 .inner_margin(egui::Margin::same(6.0))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -784,9 +1118,9 @@ impl CompanionApp {
                                     .color(p.muted_text),
                                 );
                             } else {
-                                let tracks_snapshot = self.tracks.clone();
-                                for (i, t) in tracks_snapshot.iter().enumerate() {
-                                    let name = t
+                                let tracks_len = self.tracks.len();
+                                for i in 0..tracks_len {
+                                    let name = self.tracks[i]
                                         .file_name()
                                         .map(|n| n.to_string_lossy().to_string())
                                         .unwrap_or_default();
@@ -795,6 +1129,10 @@ impl CompanionApp {
                                         i,
                                         name,
                                     );
+                                    if resp.changed() {
+                                        self.selected_path =
+                                            self.tracks.get(i).cloned();
+                                    }
                                     if resp.double_clicked() {
                                         match self.player.play(Some(i)) {
                                             Ok(()) => {
@@ -869,7 +1207,7 @@ impl CompanionApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!("Audio backend unavailable: {err}"))
-                        .color(p.muted_text)
+                        .color(p.error)
                         .small(),
                 );
             }

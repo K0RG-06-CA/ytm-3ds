@@ -31,6 +31,21 @@ pub fn is_valid_ipv4(value: &str) -> bool {
     v.parse::<Ipv4Addr>().is_ok()
 }
 
+/// True only for loopback or private/LAN IPv4 ranges (RFC 1918, link-local,
+/// CGNAT). Used to refuse sending credentials to public addresses.
+pub fn is_private_lan_ipv4(value: &str) -> bool {
+    let Ok(ip) = value.trim().parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -47,6 +62,26 @@ mod tests {
         assert!(!is_valid_ipv4(""));
         assert!(!is_valid_ipv4("1.2.3.4/24"));
         assert!(!is_valid_ipv4("::1"));
+    }
+
+    #[test]
+    fn private_lan_ipv4_ranges() {
+        assert!(is_private_lan_ipv4("127.0.0.1"));
+        assert!(is_private_lan_ipv4("10.0.0.5"));
+        assert!(is_private_lan_ipv4("172.16.0.1"));
+        assert!(is_private_lan_ipv4("172.31.255.255"));
+        assert!(is_private_lan_ipv4("192.168.1.42"));
+        assert!(is_private_lan_ipv4("169.254.1.1"));
+        assert!(is_private_lan_ipv4("100.64.0.1"));
+        assert!(is_private_lan_ipv4("100.127.255.254"));
+        assert!(!is_private_lan_ipv4("172.32.0.1"));
+        assert!(!is_private_lan_ipv4("100.128.0.1"));
+        assert!(!is_private_lan_ipv4("8.8.8.8"));
+        assert!(!is_private_lan_ipv4("1.2.3.4"));
+        assert!(!is_private_lan_ipv4("0.0.0.0"));
+        assert!(!is_private_lan_ipv4("255.255.255.255"));
+        assert!(!is_private_lan_ipv4("not-an-ip"));
+        assert!(!is_private_lan_ipv4(""));
     }
 
     #[test]

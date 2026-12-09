@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::Read;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use subtle::ConstantTimeEq;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -31,6 +32,11 @@ pub const VIDEO_ID_LEN: usize = 11;
 pub const YTDLP_FORMAT: &str =
     "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio[ext=mp3]/bestaudio";
 pub const MAX_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+/// yt-dlp extraction deadline; a hung subprocess is killed after this.
+pub const EXTRACT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Minimum accepted proxy-token length (generated tokens are 22 chars).
+pub const MIN_TOKEN_LEN: usize = 16;
 pub const SERVICE_NAME: &str = "ytm-3ds-proxy";
 pub const AUDIO_SUFFIXES: [&str; 5] = [".webm", ".opus", ".ogg", ".mp3", ".wav"];
 
@@ -81,7 +87,11 @@ pub fn is_valid_video_id(video_id: &str) -> bool {
 }
 
 /// Constant-time token comparison (lengths may leak; values must not).
+/// Empty or too-short expected tokens never match (fail closed).
 pub fn token_matches(provided: &str, expected: &str) -> bool {
+    if expected.len() < MIN_TOKEN_LEN {
+        return false;
+    }
     provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
@@ -140,6 +150,42 @@ pub fn validate_audio_file(path: &Path) -> Result<&'static str, ProxyError> {
     })
 }
 
+/// Open once, read at most `MAX_STREAM_BYTES + 1`, and validate the exact
+/// bytes that will be sent (no stat/read race).
+pub fn read_validated_audio(path: &Path) -> Result<(Vec<u8>, &'static str), ProxyError> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| ProxyError::Extract(format!("cannot read {}: {e}", path.display())))?;
+    let mut data = Vec::new();
+    f.by_ref()
+        .take(MAX_STREAM_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| ProxyError::Extract(format!("cannot read {}: {e}", path.display())))?;
+    if data.len() as u64 > MAX_STREAM_BYTES {
+        return Err(ProxyError::TooLarge(format!(
+            "audio exceeds 64 MB cap ({} bytes): {}",
+            data.len(),
+            path.display()
+        )));
+    }
+    if data.is_empty() {
+        return Err(ProxyError::Unsupported(format!(
+            "empty audio file: {}",
+            path.display()
+        )));
+    }
+    let kind = sniff_audio_kind(&data).ok_or_else(|| {
+        ProxyError::Unsupported(format!(
+            "unsupported audio container in {} (expected WebM/Ogg/MP3/WAV; raw M4A/AAC not allowed)",
+            path.display()
+        ))
+    })?;
+    Ok((data, kind))
+}
+
+pub(crate) fn max_filesize_arg() -> String {
+    format!("{}M", MAX_STREAM_BYTES / 1024 / 1024)
+}
+
 // ---------------------------------------------------------------------------
 // yt-dlp plumbing
 // ---------------------------------------------------------------------------
@@ -158,8 +204,10 @@ pub fn yt_dlp_available() -> bool {
 }
 
 pub fn get_yt_dlp_version() -> String {
-    match Command::new("yt-dlp").arg("--version").output() {
-        Ok(out) => {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--version");
+    match run_with_timeout(&mut cmd, Duration::from_secs(10), None) {
+        Ok(out) if out.status.success() => {
             let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if v.is_empty() {
                 "unknown".to_string()
@@ -167,25 +215,86 @@ pub fn get_yt_dlp_version() -> String {
                 v
             }
         }
+        Ok(out) => format!("unknown (exit {})", out.status.code().unwrap_or(-1)),
+        Err(ProxyError::Extract(m)) if m.contains("timed out") => "unknown (timeout)".into(),
         Err(_) => "not installed".to_string(),
     }
 }
 
 /// Self-update yt-dlp (`yt-dlp -U`); return a short human-readable result.
-pub fn update_yt_dlp() -> String {
-    match Command::new("yt-dlp").arg("-U").output() {
-        Ok(out) => {
+pub fn update_yt_dlp(cancel: Option<&AtomicBool>) -> String {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("-U");
+    match run_with_timeout(&mut cmd, Duration::from_secs(600), cancel) {
+        Ok(out) if out.status.success() => {
             let combined = String::from_utf8_lossy(&out.stdout).to_string()
                 + &String::from_utf8_lossy(&out.stderr);
             combined
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .last()
+                .lines().rfind(|l| !l.trim().is_empty())
                 .map(|l| l.to_string())
                 .unwrap_or_else(|| format!("yt-dlp updated (exit {})", out.status.code().unwrap_or(-1)))
         }
-        Err(e) => format!("yt-dlp is not installed; run: pip install -U yt-dlp ({e})"),
+        Ok(out) => {
+            let combined = String::from_utf8_lossy(&out.stderr).to_string()
+                + &String::from_utf8_lossy(&out.stdout);
+            let tail = combined
+                .lines().rfind(|l| !l.trim().is_empty())
+                .unwrap_or("no output")
+                .to_string();
+            format!(
+                "yt-dlp update failed (exit {}): {tail}",
+                out.status.code().unwrap_or(-1)
+            )
+        }
+        Err(e) => e.to_string(),
     }
+}
+
+/// Run a command with a hard deadline; kill the child on expiry or cancel.
+pub(crate) fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::process::Output, ProxyError> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ProxyError::Extract(format!(
+                "yt-dlp is not installed; run: pip install -U yt-dlp ({e})"
+            ))
+        } else {
+            ProxyError::Extract(format!("could not run yt-dlp ({e})"))
+        }
+    })?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    let _ = child.kill();
+                    let _ = child.wait_with_output();
+                    return Err(ProxyError::Extract("cancelled".into()));
+                }
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait_with_output();
+                    return Err(ProxyError::Extract(format!(
+                        "yt-dlp timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                return Err(ProxyError::Extract(format!("yt-dlp wait failed: {e}")));
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| ProxyError::Extract(format!("yt-dlp output failed: {e}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -223,11 +332,47 @@ impl StreamExtractor {
     }
 
     fn lock_for(&self, video_id: &str) -> Arc<Mutex<()>> {
-        let mut guard = self.locks.lock().unwrap();
+        let mut guard = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .entry(video_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    /// Evict oldest cache files until total size is at or under the quota.
+    fn enforce_cache_quota(&self) {
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        let mut total = 0u64;
+        if let Ok(entries) = fs::read_dir(&self.cache_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Ok(m) = e.metadata() {
+                    total += m.len();
+                    let modified = m
+                        .modified()
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    files.push((modified, m.len(), p));
+                }
+            }
+        }
+        if total <= MAX_CACHE_BYTES {
+            return;
+        }
+        files.sort_by_key(|(t, _, _)| *t);
+        for (_, size, p) in files {
+            if total <= MAX_CACHE_BYTES {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
     }
 
     pub fn cached_path(&self, video_id: &str) -> Option<PathBuf> {
@@ -257,7 +402,7 @@ impl StreamExtractor {
             return Ok(p);
         }
         let lock = self.lock_for(video_id);
-        let _guard = lock.lock().unwrap();
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(p) = self.cached_path(video_id) {
             return Ok(p);
         }
@@ -266,7 +411,9 @@ impl StreamExtractor {
 
     fn extract_uncached(&self, video_id: &str) -> Result<PathBuf, ProxyError> {
         if let Some(hook) = &self.hook {
-            return hook(video_id, &self.cache_dir);
+            let path = hook(video_id, &self.cache_dir)?;
+            self.enforce_cache_quota();
+            return Ok(path);
         }
         let url = format!("https://music.youtube.com/watch?v={video_id}");
         let template = self
@@ -274,15 +421,22 @@ impl StreamExtractor {
             .join(format!("{video_id}.%(ext)s"))
             .to_string_lossy()
             .to_string();
+        let max_filesize = max_filesize_arg();
         let mut cmd = Command::new("yt-dlp");
-        cmd.args(["-f", YTDLP_FORMAT, "-o", &template, "--no-playlist", "--restrict-filenames"])
-            .arg(&url);
+        cmd.args([
+            "-f",
+            YTDLP_FORMAT,
+            "-o",
+            &template,
+            "--no-playlist",
+            "--restrict-filenames",
+            "--max-filesize",
+            &max_filesize,
+            "--",
+        ])
+        .arg(&url);
         (self.log)(&format!("extracting {video_id} with yt-dlp..."));
-        let out = cmd.output().map_err(|e| {
-            ProxyError::Extract(format!(
-                "yt-dlp is not installed; run: pip install -U yt-dlp ({e})"
-            ))
-        })?;
+        let out = run_with_timeout(&mut cmd, EXTRACT_TIMEOUT, None)?;
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.cache_dir) {
             for e in entries.flatten() {
@@ -296,27 +450,39 @@ impl StreamExtractor {
             }
         }
         candidates.sort();
-        if !out.status.success() || candidates.is_empty() {
+        // Return the first valid candidate; delete invalid ones and keep
+        // trying other fallbacks for the same video.
+        let mut first_err: Option<ProxyError> = None;
+        for cand in &candidates {
+            match validate_audio_file(cand) {
+                Ok(_) => {
+                    self.enforce_cache_quota();
+                    return Ok(cand.clone());
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(cand);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if !out.status.success() {
             let combined = String::from_utf8_lossy(&out.stderr).to_string()
                 + &String::from_utf8_lossy(&out.stdout);
             let tail = combined
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .last()
+                .lines().rfind(|l| !l.trim().is_empty())
                 .map(|l| l.to_string())
                 .unwrap_or_else(|| format!("exit {}", out.status.code().unwrap_or(-1)));
             return Err(ProxyError::Extract(format!(
                 "yt-dlp extraction failed for {video_id}: {tail}"
             )));
         }
-        let path = candidates[0].clone();
-        match validate_audio_file(&path) {
-            Ok(_) => Ok(path),
-            Err(e) => {
-                let _ = fs::remove_file(&path);
-                Err(e)
-            }
-        }
+        Err(first_err.unwrap_or_else(|| {
+            ProxyError::Extract(format!(
+                "yt-dlp produced no audio file for {video_id}"
+            ))
+        }))
     }
 
     pub fn cache_size_bytes(&self) -> u64 {
@@ -429,28 +595,27 @@ fn handle_request(request: tiny_http::Request, state: &HandlerState) {
         let result = state
             .extractor
             .extract(video_id)
-            .and_then(|p| validate_audio_file(&p).map(|k| (p, k)))
-            .and_then(|(p, k)| {
-                fs::read(&p)
-                    .map(|d| (d, k))
-                    .map_err(|e| ProxyError::Extract(format!("cache read failed: {e}")))
-            });
+            .and_then(|p| read_validated_audio(&p));
         match result {
             Ok((data, kind)) => {
                 let ct = Header::from_bytes(b"Content-Type", content_type_for_kind(kind).as_bytes())
                     .unwrap();
                 let is_head = method == Method::Head;
-                let resp = if is_head {
+                let len = data.len();
+                let mut resp = if is_head {
                     Response::from_data(Vec::new())
-                        .with_status_code(StatusCode(200))
-                        .with_header(close_header())
-                        .with_header(ct)
                 } else {
                     Response::from_data(data)
-                        .with_status_code(StatusCode(200))
-                        .with_header(close_header())
-                        .with_header(ct)
-                };
+                }
+                .with_status_code(StatusCode(200))
+                .with_header(close_header())
+                .with_header(ct);
+                if is_head {
+                    resp = resp.with_header(
+                        Header::from_bytes(b"Content-Length", len.to_string().as_bytes())
+                            .unwrap(),
+                    );
+                }
                 let _ = request.respond(resp);
             }
             Err(ProxyError::Unsupported(m)) => {
@@ -467,18 +632,6 @@ fn handle_request(request: tiny_http::Request, state: &HandlerState) {
     }
 
     let _ = request.respond(error_response(404, "not found"));
-}
-
-fn free_port(host: &str) -> u16 {
-    let bind_addr = match host {
-        "0.0.0.0" => "127.0.0.1:0".to_string(),
-        h if h.contains(':') => h.to_string(),
-        h => format!("{h}:0"),
-    };
-    TcpListener::bind(bind_addr.as_str())
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(0)
 }
 
 /// Start/stop wrapper around the proxy HTTP server.
@@ -528,7 +681,7 @@ impl StreamProxy {
     }
 
     pub fn is_running(&self) -> bool {
-        self.handle.is_some()
+        self.handle.is_some() && self.running.load(Ordering::SeqCst)
     }
 
     pub fn bound_port(&self) -> u16 {
@@ -543,41 +696,49 @@ impl StreamProxy {
         if self.is_running() {
             return Ok(());
         }
-        let port = if self.port == 0 {
-            free_port(&self.host)
-        } else {
-            self.port
-        };
-        let addr = format!("{}:{port}", self.host);
+        if let Some(stale) = self.handle.take() {
+            // Previous server thread died; reap it without blocking forever.
+            std::thread::spawn(move || {
+                let _ = stale.join();
+            });
+            self.running.store(false, Ordering::SeqCst);
+        }
+        if self.token.len() < MIN_TOKEN_LEN {
+            return Err(ProxyError::Extract(
+                "proxy token missing or too short; regenerate a token".into(),
+            ));
+        }
+        let addr = format!("{}:{}", self.host, self.port);
         let server = Server::http(&addr)
             .map_err(|e| ProxyError::Extract(format!("could not bind {addr}: {e}")))?;
-        self.bound_port = port;
+        let tiny_http::ListenAddr::IP(bound_addr) = server.server_addr();
+        self.bound_port = bound_addr.port();
         self.running.store(true, Ordering::SeqCst);
-        let state = HandlerState {
+        let state = Arc::new(HandlerState {
             token: self.token.clone(),
             extractor: self.extractor.clone(),
             log: self.log.clone(),
-        };
+        });
         let running = self.running.clone();
-        let log = self.log.clone();
         self.handle = Some(std::thread::spawn(move || {
             for request in server.incoming_requests() {
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
-                handle_request(request, &state);
+                let state = state.clone();
+                std::thread::spawn(move || handle_request(request, &state));
             }
-            let _ = log;
+            running.store(false, Ordering::SeqCst);
         }));
         (self.log)(&format!("proxy listening on {}:{}", self.host, self.bound_port));
         Ok(())
     }
 
     pub fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
         if self.handle.is_none() {
             return;
         }
-        self.running.store(false, Ordering::SeqCst);
         // Wake the blocking accept loop with a complete dummy request
         // (a bare TCP connect would leave tiny_http waiting for a request).
         if let Ok(mut s) = TcpStream::connect(format!("127.0.0.1:{}", self.bound_port)) {
@@ -586,7 +747,14 @@ impl StreamProxy {
             let _ = s.flush();
         }
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let _ = h.join();
+                let _ = tx.send(());
+            });
+            if rx.recv_timeout(Duration::from_secs(3)).is_err() {
+                (self.log)("proxy stop timed out; listener thread may still exit");
+            }
         }
         (self.log)("proxy stopped");
     }
@@ -616,7 +784,7 @@ mod tests {
 
     const WEBM: &[u8] = b"\x1a\x45\xdf\xa3rest-of-webm-frame";
     const M4A: &[u8] = b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00";
-    const TOKEN: &str = "test-token-123";
+    const TOKEN: &str = "test-token-123456";
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -729,9 +897,12 @@ mod tests {
         assert!(!is_valid_video_id("shrt"));
         assert!(!is_valid_video_id(&"x".repeat(17)));
         assert!(!is_valid_video_id(&"x".repeat(10)));
-        assert!(token_matches("tok", "tok"));
-        assert!(!token_matches("tok", "nope"));
-        assert!(!token_matches("", "tok"));
+        assert!(token_matches("test-token-123456", "test-token-123456"));
+        assert!(!token_matches("test-token-123456", "test-token-654321"));
+        assert!(!token_matches("", "test-token-123456"));
+        // Fail closed: empty or too-short expected tokens never match.
+        assert!(!token_matches("", ""));
+        assert!(!token_matches("tok", "tok"));
     }
 
     #[test]
@@ -797,5 +968,112 @@ mod tests {
     fn ytdlp_helpers_do_not_panic() {
         let _ = get_yt_dlp_version();
         let _ = yt_dlp_available();
+    }
+
+    #[test]
+    fn empty_token_start_rejected() {
+        let dir = tmp_dir("emptytoken");
+        let mut proxy = StreamProxy::with_extractor(
+            "127.0.0.1",
+            0,
+            "",
+            Arc::new(StreamExtractor::new(dir.clone())),
+        );
+        assert!(proxy.start().is_err());
+        assert!(!proxy.is_running());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_matches_get_content_length() {
+        use std::io::Write as _;
+        let dir = tmp_dir("head");
+        let fake = fake_extractor(&dir);
+        let mut proxy =
+            StreamProxy::with_extractor("127.0.0.1", 0, TOKEN, fake.extractor.clone());
+        proxy.start().unwrap();
+        let port = proxy.bound_port();
+        // Raw HEAD request: headers must carry the GET length, body empty.
+        let mut stream =
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+        write!(
+            stream,
+            "HEAD /stream/abc123XYZ_0 HTTP/1.1\r\nHost: localhost\r\nX-Proxy-Token: {TOKEN}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let cls: Vec<&str> = head
+            .lines()
+            .filter(|l| l.to_lowercase().starts_with("content-length:"))
+            .collect();
+        assert_eq!(cls.len(), 1, "exactly one Content-Length: {head}");
+        assert_eq!(cls[0].split(':').nth(1).unwrap().trim(), WEBM.len().to_string());
+        assert!(body.is_empty(), "HEAD body must be empty, got {body:?}");
+        proxy.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_first_candidate_falls_back() {
+        let dir = tmp_dir("fallback");
+        let mut ex = StreamExtractor::new(dir.clone());
+        ex.hook = Some(Arc::new(move |video_id: &str, cache_dir: &Path| {
+            // Sorted order puts .mp3 before .webm; .mp3 holds M4A bytes.
+            fs::write(cache_dir.join(format!("{video_id}.mp3")), M4A).unwrap();
+            let webm = cache_dir.join(format!("{video_id}.webm"));
+            fs::write(&webm, WEBM).unwrap();
+            Ok(webm)
+        }));
+        let ex = Arc::new(ex);
+        let got = ex.extract("abc123XYZ_0").unwrap();
+        assert!(got.extension().unwrap() == "webm", "got {}", got.display());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_validated_enforces_cap() {
+        let dir = tmp_dir("cap");
+        let big = dir.join("big.webm");
+        let mut f = fs::File::create(&big).unwrap();
+        use std::io::Write as _;
+        f.write_all(b"\x1a\x45\xdf\xa3").unwrap();
+        f.set_len(MAX_STREAM_BYTES + 1).unwrap();
+        drop(f);
+        assert!(matches!(
+            read_validated_audio(&big),
+            Err(ProxyError::TooLarge(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn health_responds_while_extract_in_flight() {
+        let dir = tmp_dir("slow");
+        let mut ex = StreamExtractor::new(dir.clone());
+        ex.hook = Some(Arc::new(move |video_id: &str, cache_dir: &Path| {
+            std::thread::sleep(Duration::from_secs(2));
+            let p = cache_dir.join(format!("{video_id}.webm"));
+            fs::write(&p, WEBM).unwrap();
+            Ok(p)
+        }));
+        let mut proxy =
+            StreamProxy::with_extractor("127.0.0.1", 0, TOKEN, Arc::new(ex));
+        proxy.start().unwrap();
+        let port = proxy.bound_port();
+        let started = Instant::now();
+        let slow = std::thread::spawn(move || http_get(port, "/stream/abc123XYZ_0", Some(TOKEN)));
+        std::thread::sleep(Duration::from_millis(300));
+        let (status, _, _) = http_get(port, "/health", None);
+        assert_eq!(status, 200, "/health must not block behind extraction");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (sstatus, body, _) = slow.join().unwrap();
+        assert_eq!(sstatus, 200);
+        assert_eq!(body, WEBM);
+        proxy.stop();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

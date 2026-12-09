@@ -62,6 +62,8 @@ pub struct PreviewPlayer {
     _stream: Option<OutputStream>,
     handle: Option<rodio::OutputStreamHandle>,
     sink: Option<Sink>,
+    /// Path loaded in the current sink (identity for pause/resume checks).
+    current_path: Option<PathBuf>,
     backend_error: Option<String>,
 }
 
@@ -81,6 +83,7 @@ impl PreviewPlayer {
             _stream: None,
             handle: None,
             sink: None,
+            current_path: None,
             backend_error: None,
         }
     }
@@ -104,24 +107,29 @@ impl PreviewPlayer {
     }
 
     /// Play track `index` (or the current track when `None`).
+    ///
+    /// Transactional: the new file is opened and decoded before the index,
+    /// sink, or state change. On failure the previous track keeps its
+    /// consistent index/state and the error is returned.
     pub fn play(&mut self, index: Option<usize>) -> Result<(), PlayerError> {
-        if let Some(i) = index {
-            if i >= self.tracks.len() {
-                return Err(PlayerError(format!("track index out of range: {i}")));
-            }
-            self.index = Some(i);
+        let target = index.or(self.index);
+        let Some(target) = target else {
+            return Err(PlayerError("no track selected".into()));
+        };
+        if target >= self.tracks.len() {
+            return Err(PlayerError(format!("track index out of range: {target}")));
         }
-        let path = self
-            .current()
-            .map(|p| p.to_path_buf())
-            .ok_or_else(|| PlayerError("no track selected".into()))?;
+        let path = self.tracks[target].clone();
         if !path.is_file() {
             return Err(PlayerError(format!("track not found: {}", path.display())));
         }
-        if self.state == PlaybackState::Paused {
+        if self.state == PlaybackState::Paused
+            && self.current_path.as_deref() == Some(path.as_path())
+        {
             if let Some(sink) = &self.sink {
                 sink.play();
                 self.state = PlaybackState::Playing;
+                self.index = Some(target);
                 return Ok(());
             }
         }
@@ -162,6 +170,8 @@ impl PreviewPlayer {
         sink.append(source);
         sink.play();
         self.sink = Some(sink);
+        self.current_path = Some(path);
+        self.index = Some(target);
         self.state = PlaybackState::Playing;
         Ok(())
     }
@@ -181,7 +191,23 @@ impl PreviewPlayer {
         if let Some(sink) = self.sink.take() {
             sink.stop();
         }
+        self.current_path = None;
         self.state = PlaybackState::Stopped;
+    }
+
+    /// Observe sink completion (natural end of track). Call every UI frame:
+    /// a finished track transitions to Stopped instead of reporting
+    /// Playing/Paused forever.
+    pub fn poll(&mut self) {
+        if self.state == PlaybackState::Stopped {
+            return;
+        }
+        let finished = self.sink.as_ref().is_none_or(|s| s.empty());
+        if finished {
+            self.sink = None;
+            self.current_path = None;
+            self.state = PlaybackState::Stopped;
+        }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -193,6 +219,7 @@ impl PreviewPlayer {
 
     pub fn is_playing(&self) -> bool {
         self.state == PlaybackState::Playing
+            && self.sink.as_ref().is_none_or(|s| !s.empty())
     }
 }
 
@@ -252,6 +279,17 @@ mod tests {
         player.pause();
         player.stop();
         assert_eq!(player.state, PlaybackState::Stopped);
+
+        // Failed switch leaves the previous index/state consistent.
+        let mut psw = PreviewPlayer::new();
+        psw.set_tracks(vec![dir.join("missing.mp3"), wav.clone()], 0);
+        let played = psw.play(Some(1)); // garbage wav: decode or device error
+        if played.is_err() {
+            assert_eq!(psw.index, Some(0), "failed play must not move the index");
+        }
+        assert_eq!(psw.state, PlaybackState::Stopped);
+        psw.poll(); // no sink: must not panic or change state
+        assert_eq!(psw.state, PlaybackState::Stopped);
 
         // Missing file: deterministic error before any backend use.
         let mut p2 = PreviewPlayer::new();

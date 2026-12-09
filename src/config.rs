@@ -6,11 +6,13 @@
 //! Python `secrets.token_urlsafe(16)`) and persisted in `config.json`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+
+use crate::proxy::MIN_TOKEN_LEN;
 
 pub const APP_DIR_NAME: &str = "YTM-3DS Companion";
 pub const DEFAULT_PORT: u16 = 8787;
@@ -63,6 +65,7 @@ pub struct AppConfig {
     pub include_proxy: bool,
     pub include_cookies: bool,
     pub last_3ds_ip: String,
+    pub lan_ip: String,
     pub download_folder: String,
     pub ui_theme: String,
     #[serde(skip)]
@@ -78,6 +81,7 @@ impl Default for AppConfig {
             include_proxy: true,
             include_cookies: true,
             last_3ds_ip: String::new(),
+            lan_ip: String::new(),
             download_folder: String::new(),
             ui_theme: "win_vista".to_string(),
             config_dir: default_config_dir(),
@@ -121,7 +125,8 @@ impl AppConfig {
             }
         }
         if let Some(t) = obj.get("proxy_token").and_then(|v| v.as_str()) {
-            if !t.is_empty() {
+            // Fail closed: never adopt an empty/too-short stored token.
+            if t.len() >= MIN_TOKEN_LEN {
                 self.proxy_token = t.to_string();
             }
         }
@@ -139,6 +144,9 @@ impl AppConfig {
         if let Some(s) = obj.get("last_3ds_ip").and_then(|v| v.as_str()) {
             self.last_3ds_ip = s.to_string();
         }
+        if let Some(s) = obj.get("lan_ip").and_then(|v| v.as_str()) {
+            self.lan_ip = s.to_string();
+        }
         if let Some(s) = obj.get("download_folder").and_then(|v| v.as_str()) {
             self.download_folder = s.to_string();
         }
@@ -154,17 +162,48 @@ impl AppConfig {
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(self.cache_dir())?;
         let payload = serde_json::to_string_pretty(self)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
         let path = self.config_path();
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, format!("{payload}\n"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        // Unique temp name + create_new: never follow a pre-planted file
+        // or symlink at a predictable `config.tmp` path.
+        let mut last_err: Option<io::Error> = None;
+        for _ in 0..4 {
+            let tmp = self
+                .config_dir
+                .join(format!("config-{}.tmp", &generate_proxy_token()[..8]));
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+            {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            if let Err(e) = file.write_all(format!("{payload}\n").as_bytes()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+            drop(file);
+            match fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(path),
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
         }
-        fs::rename(&tmp, &path)?;
-        Ok(path)
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::AlreadyExists, "could not create config temp file")
+        }))
     }
 
     pub fn regenerate_token(&mut self) -> &str {
