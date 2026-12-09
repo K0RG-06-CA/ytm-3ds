@@ -38,6 +38,8 @@ private:
     void downloadSelectedTrack();
     void downloadSelectedPlaylist();
     void reloadAccount();
+    void loadCoverArtForTrack(const Track& track);
+    void refreshCacheSizeLabel();
 
     const std::vector<Track>* currentList() const;
     int currentListCount() const;
@@ -45,6 +47,7 @@ private:
 
     Renderer m_renderer;
     AudioPlayer m_player;
+    CoverArt m_coverArt;
 
     u32* m_socBuffer = nullptr;
     bool m_socReady = false;
@@ -74,6 +77,7 @@ private:
 
     std::string m_searchQuery;
     std::string m_statusBanner;
+    std::string m_cacheSizeLabel;
     int m_statusTimerFrames = 0;
 
     bool m_wifiConnected = false;

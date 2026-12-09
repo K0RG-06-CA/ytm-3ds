@@ -30,6 +30,7 @@ struct Track {
     std::string album;
     std::string localPath;   // Non-empty if on SD card or cached
     std::string streamUrl;   // Resolved HTTPS audio URL (if online)
+    std::string thumbnailUrl; // Album art JPEG URL (YouTube Music)
     double durationSec = 0.0;
     TrackSource source = TrackSource::LocalSD;
     AudioFormat format = AudioFormat::Unknown;

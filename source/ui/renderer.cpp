@@ -281,20 +281,31 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
         // Metro Now Playing View
         const Track& tr = state.currentTrack;
 
-        // Sharp Metro Album Art Tile (104 x 104)
+        // Sharp Metro Album Art Tile (104 x 104) — real JPEG / ID3v2 texture or Metro monogram fallback
         float tileX = 14.0f;
         float tileY = 46.0f;
         float tileS = 104.0f;
-        u32 tileBg = hashTileColor(tr.title + tr.artist);
-        C2D_DrawRectSolid(tileX, tileY, 0.3f, tileS, tileS, tileBg);
-        // Subtle Metro bottom-left accent strip inside tile
-        C2D_DrawRectSolid(tileX, tileY + tileS - 6.0f, 0.35f, tileS, 6.0f, accent);
-        drawText(tileX + 10.0f, tileY + tileS - 36.0f, 0.78f, C2D_Color32(0xFF, 0xFF, 0xFF, 0xE6),
-                 buildMonogram(tr.title));
+        if (state.coverArt && state.coverArt->isLoaded()) {
+            C2D_Image img = state.coverArt->image();
+            float sx = tileS / static_cast<float>(img.subtex->width);
+            float sy = tileS / static_cast<float>(img.subtex->height);
+            C2D_DrawImageAt(img, tileX, tileY, 0.35f, nullptr, sx, sy);
+            C2D_DrawRectSolid(tileX, tileY + tileS - 3.0f, 0.4f, tileS, 3.0f, accent);
+        } else {
+            u32 tileBg = hashTileColor(tr.title + tr.artist);
+            C2D_DrawRectSolid(tileX, tileY, 0.3f, tileS, tileS, tileBg);
+            C2D_DrawRectSolid(tileX, tileY + tileS - 6.0f, 0.35f, tileS, 6.0f, accent);
+            drawText(tileX + 10.0f, tileY + tileS - 36.0f, 0.78f, C2D_Color32(0xFF, 0xFF, 0xFF, 0xE6),
+                     buildMonogram(tr.title));
+        }
 
-        // Right-side Track Metadata
+        // Right-side Track Metadata + Shuffle / Repeat Badges
         float metaX = 132.0f;
-        drawText(metaX, 44.0f, FONT_CAPTION, COLOR_TEXT_MUTED, "NOW PLAYING");
+        std::string npHeader = "NOW PLAYING";
+        if (state.settings.shuffle) npHeader += "  •  SHUF";
+        if (state.settings.repeat == RepeatMode::One) npHeader += "  •  REP 1";
+        else if (state.settings.repeat == RepeatMode::All) npHeader += "  •  REP";
+        drawText(metaX, 44.0f, FONT_CAPTION, COLOR_TEXT_MUTED, npHeader);
         drawText(metaX, 60.0f, FONT_TITLE_LG, COLOR_TEXT_PRIMARY, truncate(tr.title, 22));
         drawText(metaX, 88.0f, FONT_ROW_TITLE, COLOR_TEXT_SECOND, truncate(tr.artist, 28));
         drawText(metaX, 108.0f, FONT_CAPTION, COLOR_TEXT_MUTED, truncate(tr.album, 32));
@@ -369,20 +380,21 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
         };
         const char* repeatStr = (state.settings.repeat == RepeatMode::Off) ? "OFF"
                               : (state.settings.repeat == RepeatMode::All) ? "ALL" : "ONE";
-        SettingRow rows[7] = {
+        SettingRow rows[8] = {
             {"Google Account (cookies.txt)", state.signedIn ? "SIGNED IN" : "RELOAD", state.signedIn},
             {"Pocket Mode (Lid-Closed Play)", state.settings.pocketModeEnabled ? "ON" : "OFF", state.settings.pocketModeEnabled},
             {"Pocket L/R Track Skip", state.settings.pocketShoulderSkip ? "ON" : "OFF", state.settings.pocketShoulderSkip},
             {"Offline SD-Only Mode", state.settings.offlineOnly ? "ON" : "OFF", state.settings.offlineOnly},
             {"Shuffle Queue", state.settings.shuffle ? "ON" : "OFF", state.settings.shuffle},
             {"Repeat Mode", repeatStr, state.settings.repeat != RepeatMode::Off},
-            {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true}
+            {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true},
+            {"Clear SD Stream/Art Cache", state.cacheSizeLabel.empty() ? "CLEAR" : state.cacheSizeLabel, false}
         };
 
         int maxVis = 4;
         for (int i = 0; i < maxVis; ++i) {
             int idx = state.scrollOffset + i;
-            if (idx >= 7) break;
+            if (idx >= 8) break;
             float ry = bodyY + i * ROW_HEIGHT;
             bool sel = (idx == state.selectedIndex);
             if (sel) {

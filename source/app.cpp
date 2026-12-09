@@ -63,6 +63,7 @@ bool App::init() {
     }
 
     updateSystemStatus();
+    refreshCacheSizeLabel();
     return true;
 }
 
@@ -75,6 +76,7 @@ void App::shutdown() {
 
     SdLibrary::saveSettings(m_settings);
     m_player.shutdown();
+    m_coverArt.clear();
     m_renderer.shutdown();
     HttpClient::shutdown();
 
@@ -196,6 +198,7 @@ void App::run() {
         rs.showLyrics = m_showLyrics;
         rs.hasTrack = m_hasTrack;
         rs.currentTrack = m_currentTrack;
+        rs.coverArt = &m_coverArt;
         rs.currentLyrics = m_currentLyrics;
         rs.playing = m_player.isPlaying();
         rs.paused = m_player.isPaused();
@@ -208,6 +211,7 @@ void App::run() {
         rs.openPlaylistTitle = m_openPlaylistTitle;
         rs.searchQuery = m_searchQuery;
         rs.statusBanner = m_statusBanner;
+        rs.cacheSizeLabel = m_cacheSizeLabel;
         rs.signedIn = YtmAuth::isSignedIn();
         rs.wifiConnected = m_wifiConnected;
         rs.batteryPercent = m_batteryPercent;
@@ -409,6 +413,8 @@ void App::switchTab(PivotTab tab) {
     } else if (tab == PivotTab::Library && YtmAuth::isSignedIn() && m_playlists.empty() &&
                !m_settings.offlineOnly && m_wifiConnected) {
         loadLibraryPlaylists();
+    } else if (tab == PivotTab::Settings) {
+        refreshCacheSizeLabel();
     }
 }
 
@@ -422,6 +428,13 @@ void App::activateSelectedItem() {
             case 4: m_settings.shuffle = !m_settings.shuffle; break;
             case 5: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
             case 6: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
+            case 7: {
+                int n = SdLibrary::clearCache();
+                refreshCacheSizeLabel();
+                m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
+                m_statusTimerFrames = 180;
+                return;
+            }
             default: break;
         }
         SdLibrary::saveSettings(m_settings);
@@ -515,6 +528,9 @@ void App::playTrack(Track track) {
     }
 
     m_statusBanner.clear();
+
+    // Load real album cover art (embedded ID3v2 JPEG for MP3s, or cached/fetched YouTube thumbnail)
+    loadCoverArtForTrack(track);
 
     // Load local .lrc lyrics (or fetch from LRCLib if online)
     if (m_settings.offlineOnly || !m_wifiConnected) {
@@ -759,6 +775,47 @@ void App::reloadAccount() {
     m_statusTimerFrames = 200;
 }
 
+void App::loadCoverArtForTrack(const Track& track) {
+    m_coverArt.clear();
+
+    // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline!)
+    if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
+        if (m_coverArt.loadFromMp3File(track.localPath)) {
+            return;
+        }
+    }
+
+    // 2. Cached JPEG thumbnail on SD card
+    if (!track.id.empty()) {
+        std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
+                                SdLibrary::sanitizeFilename(track.id) + ".jpg";
+        if (m_coverArt.loadFromJpegFile(cachedJpg)) {
+            return;
+        }
+    }
+
+    // 3. Download thumbnail from YouTube Music if online
+    if (!m_settings.offlineOnly && m_wifiConnected && track.source == TrackSource::YouTubeMusic) {
+        std::string jpgPath = YtmApi::fetchThumbnailToCache(track);
+        if (!jpgPath.empty()) {
+            m_coverArt.loadFromJpegFile(jpgPath);
+        }
+    }
+}
+
+void App::refreshCacheSizeLabel() {
+    size_t bytes = SdLibrary::getCacheSizeBytes();
+    char buf[24];
+    if (bytes >= 1024 * 1024) {
+        snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024) {
+        snprintf(buf, sizeof(buf), "%u KB", static_cast<unsigned>(bytes / 1024));
+    } else {
+        snprintf(buf, sizeof(buf), "0 KB");
+    }
+    m_cacheSizeLabel = buf;
+}
+
 const std::vector<Track>* App::currentList() const {
     switch (m_activeTab) {
         case PivotTab::Queue:   return &m_queue;
@@ -771,7 +828,7 @@ const std::vector<Track>* App::currentList() const {
 }
 
 int App::currentListCount() const {
-    if (m_activeTab == PivotTab::Settings) return 7;
+    if (m_activeTab == PivotTab::Settings) return 8;
     if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
         return YtmAuth::isSignedIn() ? static_cast<int>(m_playlists.size()) : 0;
     }

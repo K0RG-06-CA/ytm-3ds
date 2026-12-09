@@ -31,6 +31,9 @@ public:
 
     // Fetches synced lyrics from LRCLib (with local .lrc fallback/cache)
     static std::vector<LyricLine> fetchSyncedLyrics(const Track& track);
+
+    // Downloads/caches the JPEG album thumbnail for a track and returns local path (empty on failure)
+    static std::string fetchThumbnailToCache(const Track& track);
 };
 
 } // namespace ytm

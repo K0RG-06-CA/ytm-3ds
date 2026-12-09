@@ -298,4 +298,37 @@ void SdLibrary::saveSettings(const AppSettings& settings) {
     json_decref(root);
 }
 
+size_t SdLibrary::getCacheSizeBytes() {
+    size_t total = 0;
+    DIR* dir = opendir(kCacheDir);
+    if (!dir) return 0;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string full = std::string(kCacheDir) + "/" + ent->d_name;
+        struct stat st {};
+        if (stat(full.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
+            total += static_cast<size_t>(st.st_size);
+        }
+    }
+    closedir(dir);
+    return total;
+}
+
+int SdLibrary::clearCache() {
+    int removed = 0;
+    DIR* dir = opendir(kCacheDir);
+    if (!dir) return 0;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string full = std::string(kCacheDir) + "/" + ent->d_name;
+        if (remove(full.c_str()) == 0) {
+            ++removed;
+        }
+    }
+    closedir(dir);
+    return removed;
+}
+
 } // namespace ytm

@@ -157,6 +157,20 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
                         }
                     }
                 }
+                // Extract album art thumbnail URL (with standard YouTube JPEG fallback)
+                json_t* thumbObj = json_object_get(renderer, "thumbnail");
+                json_t* mtr = thumbObj ? json_object_get(thumbObj, "musicThumbnailRenderer") : nullptr;
+                json_t* inner = mtr ? json_object_get(mtr, "thumbnail") : nullptr;
+                json_t* thumbs = inner ? json_object_get(inner, "thumbnails") : nullptr;
+                if (json_is_array(thumbs) && json_array_size(thumbs) > 0) {
+                    json_t* best = json_array_get(thumbs, json_array_size(thumbs) - 1);
+                    json_t* u = best ? json_object_get(best, "url") : nullptr;
+                    if (json_is_string(u)) tr.thumbnailUrl = json_string_value(u);
+                }
+                if (tr.thumbnailUrl.empty()) {
+                    tr.thumbnailUrl = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
+                }
+
                 if (tr.artist.empty()) tr.artist = "YouTube Music";
                 if (!tr.title.empty()) {
                     out.push_back(std::move(tr));
@@ -493,6 +507,29 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
     if (lrc.empty()) return {};
     SdLibrary::saveLyricsForTrack(track, lrc);
     return SdLibrary::parseLrcText(lrc);
+}
+
+std::string YtmApi::fetchThumbnailToCache(const Track& track) {
+    if (track.id.empty()) return {};
+    SdLibrary::ensureDirectories();
+
+    std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
+                            SdLibrary::sanitizeFilename(track.id) + ".jpg";
+    struct stat st {};
+    if (stat(cachePath.c_str(), &st) == 0 && st.st_size > 256) {
+        return cachePath;
+    }
+
+    std::string url = track.thumbnailUrl;
+    if (url.empty() && track.source == TrackSource::YouTubeMusic) {
+        url = "https://i.ytimg.com/vi/" + track.id + "/hqdefault.jpg";
+    }
+    if (url.empty()) return {};
+
+    if (HttpClient::downloadToFile(url, cachePath, nullptr, nullptr, nullptr)) {
+        return cachePath;
+    }
+    return {};
 }
 
 } // namespace ytm

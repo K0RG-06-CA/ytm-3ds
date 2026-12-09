@@ -42,7 +42,7 @@ LDFLAGS         := -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 LIBS            := -lcitro2d -lcitro3d \
                    -lcurl -lmbedtls -lmbedx509 -lmbedcrypto \
-                   -ljansson -lopusfile -lopus -logg -lmpg123 -lz \
+                   -ljansson -lopusfile -lopus -logg -lmpg123 -ljpeg -lz \
                    -lctru -lm
 
 LIBDIRS         := $(CTRULIB) $(PORTLIBS)

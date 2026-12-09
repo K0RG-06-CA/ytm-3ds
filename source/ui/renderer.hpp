@@ -2,6 +2,7 @@
 
 #include "audio/player.hpp"
 #include "models.hpp"
+#include "ui/cover_art.hpp"
 #include <array>
 #include <citro2d.h>
 #include <string>
@@ -17,6 +18,7 @@ struct RenderState {
     bool showLyrics = false;
     bool hasTrack = false;
     Track currentTrack;
+    const CoverArt* coverArt = nullptr;
     std::vector<LyricLine> currentLyrics;
 
     bool playing = false;
@@ -32,6 +34,7 @@ struct RenderState {
 
     std::string searchQuery;
     std::string statusBanner;
+    std::string cacheSizeLabel;
     bool busy = false;
 
     bool signedIn = false;
