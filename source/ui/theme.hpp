@@ -44,6 +44,7 @@ constexpr u32 ACCENT_WP_VIOLET   = C2D_Color32(0xAA, 0x00, 0xFF, 0xFF);
 
 constexpr u32 COLOR_SUCCESS      = C2D_Color32(0x22, 0xC5, 0x5E, 0xFF);
 constexpr u32 COLOR_WARNING      = C2D_Color32(0xF5, 0x9E, 0x0B, 0xFF);
+constexpr u32 COLOR_ERROR        = C2D_Color32(0xC0, 0x39, 0x2B, 0xFF);
 
 // Screen dimensions
 constexpr float TOP_WIDTH        = 400.0f;

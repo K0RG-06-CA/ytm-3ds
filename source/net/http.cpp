@@ -136,6 +136,11 @@ bool applySecurityAndCommonOptions(CURL* curl, long timeoutSec, bool allowRedire
     return true;
 }
 
+int cancelXferCallback(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* flag = static_cast<std::atomic<bool>*>(clientp);
+    return (flag && flag->load()) ? 1 : 0;
+}
+
 bool appendSafeHeaders(struct curl_slist*& list, const std::vector<std::string>& headers, std::string& err) {
     for (const auto& h : headers) {
         if (!isSafeHeader(h)) {
@@ -178,7 +183,9 @@ void HttpClient::shutdown() {
 
 HttpResponse HttpClient::get(const std::string& url,
                              const std::vector<std::string>& headers,
-                             long timeoutSec) {
+                             long timeoutSec,
+                             std::atomic<bool>* cancelFlag,
+                             bool allowPlainHttp) {
     HttpResponse resp;
     if (!g_initialized.load()) {
         resp.error = "HttpClient not initialized";
@@ -202,7 +209,7 @@ HttpResponse HttpClient::get(const std::string& url,
 
     curl_easy_reset(curl);
     // Disable redirects on API calls to prevent cross-origin header leakage
-    if (!applySecurityAndCommonOptions(curl, timeoutSec, false, true, &resp.error)) {
+    if (!applySecurityAndCommonOptions(curl, timeoutSec, false, true, &resp.error, allowPlainHttp)) {
         LightLock_Unlock(&g_curlLock);
         return resp;
     }
@@ -217,6 +224,11 @@ HttpResponse HttpClient::get(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    if (cancelFlag) {
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelXferCallback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelFlag);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    }
     if (headerList) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
     }
@@ -236,7 +248,8 @@ HttpResponse HttpClient::get(const std::string& url,
 HttpResponse HttpClient::postJson(const std::string& url,
                                   const std::string& jsonBody,
                                   const std::vector<std::string>& headers,
-                                  long timeoutSec) {
+                                  long timeoutSec,
+                                  std::atomic<bool>* cancelFlag) {
     HttpResponse resp;
     if (!g_initialized.load()) {
         resp.error = "HttpClient not initialized";
@@ -280,6 +293,11 @@ HttpResponse HttpClient::postJson(const std::string& url,
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    if (cancelFlag) {
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelXferCallback);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelFlag);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    }
 
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK) {

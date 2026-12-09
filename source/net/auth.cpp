@@ -11,6 +11,7 @@
 #include <mbedtls/sha1.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace ytm {
 
@@ -228,6 +229,10 @@ static bool parseTextToCookies(const std::string& content, std::map<std::string,
     return !cookies.empty();
 }
 
+namespace {
+bool isYouTubeAuthCookie(const std::string& name);
+}
+
 bool YtmAuth::commitCookies(void* cookieMapPtr) {
     auto& cookies = *static_cast<std::map<std::string, std::string>*>(cookieMapPtr);
     if (cookies.empty()) return false;
@@ -242,8 +247,10 @@ bool YtmAuth::commitCookies(void* cookieMapPtr) {
     std::string sapisid = it->second;
     std::string header;
     for (auto& kv : cookies) {
-        if (!header.empty()) header += "; ";
-        header += kv.first + "=" + kv.second;
+        if (isYouTubeAuthCookie(kv.first)) {
+            if (!header.empty()) header += "; ";
+            header += kv.first + "=" + kv.second;
+        }
         zeroizeString(kv.second);
     }
 
@@ -307,7 +314,12 @@ void secureDeleteFile(const char* path) {
                 if (fwrite(zeros, 1, chunk, fp) != chunk) break;
                 rem -= chunk;
             }
-            fflush(fp);
+            if (fflush(fp) != 0) {
+                // Write failed mid-overwrite; still remove below so no
+                // partially-overwritten secret file is left behind.
+            } else {
+                fsync(fileno(fp));
+            }
             fclose(fp);
         }
     }

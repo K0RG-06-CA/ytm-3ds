@@ -254,7 +254,39 @@ bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
         LightLock_Unlock(&m_apiLock);
         return false;
     }
-    stopLocked();
+    // Request stop without holding m_apiLock across threadJoin: the audio
+    // thread only needs atomics and m_ndspLock, so other API calls stay live
+    // while the old decoder winds down. Only the main thread calls playFile.
+    m_stopRequested.store(true);
+    m_paused.store(false);
+    if (m_ndspReady) {
+        LightLock_Lock(&m_ndspLock);
+        ndspChnSetPaused(0, false);
+        LightLock_Unlock(&m_ndspLock);
+    }
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        threadJoin(oldThread, U64_MAX);
+        threadFree(oldThread);
+        if (m_ndspReady) {
+            LightLock_Lock(&m_ndspLock);
+            ndspChnWaveBufClear(0);
+            LightLock_Unlock(&m_ndspLock);
+        }
+    }
+    LightLock_Lock(&m_apiLock);
+    if (!m_initialized || !m_ndspReady || !m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
+        LightLock_Unlock(&m_apiLock);
+        return false;
+    }
+    m_running.store(false);
+    m_playing.store(false);
+    m_playedSamples.store(0);
+    LightLock_Lock(&m_visLock);
+    m_visLevels.fill(0.0f);
+    LightLock_Unlock(&m_visLock);
 
     m_currentPath = path;
     m_currentFormat = (format == AudioFormat::Unknown) ? SdLibrary::detectFormat(path) : format;
@@ -575,8 +607,8 @@ void AudioPlayer::decodeLoop() {
             }
             framesDecoded = doneBytes / (2 * sizeof(int16_t));
         } else if (of) {
-            int r = op_read_stereo(of, m_pcmBuf[curBuf], static_cast<int>(kBufferSamples));
-            if (r > 0) {
+            int r = op_read_stereo(of, m_pcmBuf[curBuf], static_cast<int>(kBufferFrames));
+            if (r > 0 && static_cast<size_t>(r) <= kBufferFrames) {
                 framesDecoded = static_cast<size_t>(r);
                 consecutiveHoles = 0;
             } else if (r == OP_HOLE && ++consecutiveHoles <= kMaxOpusHoles) {

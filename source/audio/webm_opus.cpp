@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <opus.h>
 #include <sys/stat.h>
@@ -180,8 +181,15 @@ bool readFloatBE(FILE* fp, uint64_t byteLen, double& outVal) {
 
 int64_t clampEnd(int64_t start, uint64_t size, bool unknown, int64_t limit) {
     if (unknown) return limit;
+    if (start >= limit) return limit;
     if (size > static_cast<uint64_t>(limit - start)) return limit;
     return start + static_cast<int64_t>(size);
+}
+
+int64_t tcToMs(uint64_t tc, uint64_t scaleNs) {
+    __int128 ms = (static_cast<__int128>(tc) * static_cast<__int128>(scaleNs)) / 1000000;
+    if (ms > INT64_MAX) return INT64_MAX;
+    return static_cast<int64_t>(ms);
 }
 
 } // namespace
@@ -317,8 +325,12 @@ bool WebmOpusDecoder::parseHeader() {
         }
     }
 
-    if (m_durationSec > 0.0 && std::isfinite(m_durationSec)) {
+    if (m_durationSec > 0.0 && std::isfinite(m_durationSec) &&
+        m_durationSec <= static_cast<double>(INT64_MAX) / 48000.0) {
         m_totalFrames = static_cast<int64_t>(m_durationSec * 48000.0);
+    } else {
+        m_durationSec = 0.0;
+        m_totalFrames = 0;
     }
     return true;
 }
@@ -336,7 +348,7 @@ bool WebmOpusDecoder::parseInfo(int64_t endPos) {
 
         if (id == kIdTimecodeScale) {
             uint64_t scale = 0;
-            if (readUintBE(m_fp, sz, scale) && scale > 0) {
+            if (readUintBE(m_fp, sz, scale) && scale > 0 && scale <= 1000000000ULL) {
                 m_timecodeScaleNs = scale;
             }
         } else if (id == kIdDuration) {
@@ -487,6 +499,7 @@ bool WebmOpusDecoder::decodeBlockData(const uint8_t* data, size_t len) {
         // EBML lacing
         uint64_t firstSz = 0;
         if (!readVintFromMem(data, len, pos, firstSz)) return false;
+        if (pos > len || firstSz > static_cast<uint64_t>(len - pos)) return false;
         frameSizes.push_back(static_cast<size_t>(firstSz));
         int64_t prevSz = static_cast<int64_t>(firstSz);
         size_t sum = static_cast<size_t>(firstSz);
@@ -494,7 +507,8 @@ bool WebmOpusDecoder::decodeBlockData(const uint8_t* data, size_t len) {
             int64_t delta = 0;
             if (!readSignedVintFromMem(data, len, pos, delta)) return false;
             prevSz += delta;
-            if (prevSz < 0) return false;
+            if (prevSz < 0 || pos > len || prevSz > static_cast<int64_t>(len - pos)) return false;
+            if (static_cast<uint64_t>(prevSz) > static_cast<uint64_t>(len - sum)) return false;
             frameSizes.push_back(static_cast<size_t>(prevSz));
             sum += static_cast<size_t>(prevSz);
         }
@@ -561,7 +575,7 @@ bool WebmOpusDecoder::readNextPacketIntoQueue() {
         if (id == kIdTimecode && m_curBlockGroupEnd < 0) {
             uint64_t tc = 0;
             if (readUintBE(m_fp, sz, tc)) {
-                m_curClusterTimeMs = static_cast<int64_t>((tc * m_timecodeScaleNs) / 1000000ULL);
+                m_curClusterTimeMs = tcToMs(tc, m_timecodeScaleNs);
                 if (m_curClusterStart >= 0) {
                     recordClusterPoint(m_curClusterStart, m_curClusterTimeMs);
                 }
@@ -570,8 +584,11 @@ bool WebmOpusDecoder::readNextPacketIntoQueue() {
         } else if (id == kIdBlockGroup && m_curBlockGroupEnd < 0) {
             m_curBlockGroupEnd = elemEnd;
         } else if (id == kIdSimpleBlock || (id == kIdBlock && m_curBlockGroupEnd >= 0)) {
-            size_t bsz = static_cast<size_t>(std::min<int64_t>(elemEnd - bodyStart, static_cast<int64_t>(kMaxBlockBytes)));
-            if (bsz > 0 && static_cast<int64_t>(bsz) == (elemEnd - bodyStart)) {
+            int64_t blockAvail = elemEnd - bodyStart;
+            size_t bsz = (blockAvail > 0)
+                ? static_cast<size_t>(std::min<int64_t>(blockAvail, static_cast<int64_t>(kMaxBlockBytes)))
+                : 0;
+            if (bsz > 0 && static_cast<int64_t>(bsz) == blockAvail) {
                 m_blockBuf.resize(bsz);
                 if (!readExact(m_fp, m_blockBuf.data(), bsz)) return false;
                 decodeBlockData(m_blockBuf.data(), bsz);
@@ -659,7 +676,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
                     if (cid == kIdTimecode) {
                         uint64_t tc = 0;
                         if (readUintBE(m_fp, csz, tc)) {
-                            clusterMs = static_cast<int64_t>((tc * m_timecodeScaleNs) / 1000000ULL);
+                            clusterMs = tcToMs(tc, m_timecodeScaleNs);
                             gotTc = true;
                         }
                         break;
@@ -743,7 +760,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
         if (id == kIdTimecode && m_curBlockGroupEnd < 0) {
             uint64_t tc = 0;
             if (readUintBE(m_fp, sz, tc)) {
-                m_curClusterTimeMs = static_cast<int64_t>((tc * m_timecodeScaleNs) / 1000000ULL);
+                m_curClusterTimeMs = tcToMs(tc, m_timecodeScaleNs);
                 if (m_curClusterStart >= 0) {
                     recordClusterPoint(m_curClusterStart, m_curClusterTimeMs);
                 }
@@ -753,6 +770,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
             m_curBlockGroupEnd = elemEnd;
         } else if (id == kIdSimpleBlock || (id == kIdBlock && m_curBlockGroupEnd >= 0)) {
             int64_t avail = elemEnd - bodyStart;
+            if (avail <= 0) break;
             size_t peekLen = static_cast<size_t>(std::min<int64_t>(avail, 12));
             uint8_t hdr[12]{};
             if (peekLen >= 4 && readExact(m_fp, hdr, peekLen)) {

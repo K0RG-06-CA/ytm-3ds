@@ -1,5 +1,6 @@
 #include "net/worker.hpp"
 #include "net/ytm_api.hpp"
+#include "storage/sd_library.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -8,6 +9,7 @@ namespace ytm {
 
 namespace {
 constexpr size_t kWorkerStackSize = 96 * 1024;
+constexpr size_t kMaxQueuedJobs = 64;
 } // namespace
 
 NetWorker::NetWorker() {
@@ -22,7 +24,6 @@ NetWorker::~NetWorker() {
 bool NetWorker::start() {
     if (m_started.load()) return true;
     m_stop.store(false);
-    m_cancel.store(false);
     m_busy.store(false);
 
     s32 prio = 0x30;
@@ -40,7 +41,9 @@ bool NetWorker::start() {
 void NetWorker::stop() {
     if (!m_started.exchange(false)) return;
     m_stop.store(true);
-    m_cancel.store(true);
+    LightLock_Lock(&m_lock);
+    cancelLocked(false);
+    LightLock_Unlock(&m_lock);
     LightEvent_Signal(&m_wakeEvent);
     if (m_thread) {
         threadJoin(m_thread, U64_MAX);
@@ -51,22 +54,68 @@ void NetWorker::stop() {
     m_jobs.clear();
     m_results.clear();
     m_progressText.clear();
+    m_runningCancel.reset();
+    m_runningType = NetJobType::None;
     LightLock_Unlock(&m_lock);
     m_busy.store(false);
 }
 
+namespace {
+
+bool sameJobKey(const NetJob& a, const NetJob& b) {
+    if (a.type != b.type) return false;
+    switch (a.type) {
+        case NetJobType::StreamTrack:
+        case NetJobType::DownloadTrack:
+        case NetJobType::FetchCover:
+        case NetJobType::FetchLyrics:
+            return a.track.id == b.track.id;
+        case NetJobType::SearchSongs:
+        case NetJobType::FetchPlaylistTracks:
+        case NetJobType::DownloadPlaylist:
+            return a.query == b.query;
+        default:
+            return true; // singleton jobs (Home, Library, SD scan, cache size)
+    }
+}
+
+} // namespace
+
 uint32_t NetWorker::enqueue(NetJob job) {
+    if (!m_started.load()) return 0;
     uint32_t seq = m_nextSeq.fetch_add(1);
     job.seq = seq;
+    if (!job.cancelFlag) job.cancelFlag = std::make_shared<std::atomic<bool>>(false);
 
     LightLock_Lock(&m_lock);
-    // Q8: Deduplicate pending StreamTrack, FetchCover, and FetchLyrics jobs
-    if (job.type == NetJobType::StreamTrack ||
-        job.type == NetJobType::FetchCover ||
-        job.type == NetJobType::FetchLyrics) {
-        m_jobs.erase(std::remove_if(m_jobs.begin(), m_jobs.end(),
-                                    [&](const NetJob& j) { return j.type == job.type; }),
-                     m_jobs.end());
+    job.generation = m_generation;
+    // Rapid skipping: a new StreamTrack cancels the running StreamTrack now.
+    if (job.type == NetJobType::StreamTrack &&
+        m_runningType == NetJobType::StreamTrack && m_runningCancel) {
+        m_runningCancel->store(true);
+    }
+    // Deduplicate queued jobs by type + key for every job type.
+    for (auto it = m_jobs.begin(); it != m_jobs.end();) {
+        if (sameJobKey(*it, job)) {
+            it->cancelFlag->store(true);
+            if (it->type == NetJobType::StreamTrack) {
+                NetResult dropped;
+                dropped.type = it->type;
+                dropped.seq = it->seq;
+                dropped.cancelled = true;
+                dropped.track = it->track;
+                dropped.query = it->query;
+                dropped.title = it->title;
+                m_results.push_back(std::move(dropped));
+            }
+            it = m_jobs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (m_jobs.size() >= kMaxQueuedJobs) {
+        LightLock_Unlock(&m_lock);
+        return 0;
     }
     m_jobs.push_back(std::move(job));
     LightLock_Unlock(&m_lock);
@@ -75,11 +124,30 @@ uint32_t NetWorker::enqueue(NetJob job) {
     return seq;
 }
 
-void NetWorker::cancelAll() {
-    m_cancel.store(true);
-    LightLock_Lock(&m_lock);
+void NetWorker::cancelLocked(bool emitResults) {
+    ++m_generation;
+    if (m_runningCancel) m_runningCancel->store(true);
+    for (auto& j : m_jobs) {
+        if (j.cancelFlag) j.cancelFlag->store(true);
+        if (emitResults && j.type == NetJobType::StreamTrack) {
+            NetResult dropped;
+            dropped.type = j.type;
+            dropped.seq = j.seq;
+            dropped.cancelled = true;
+            dropped.track = j.track;
+            dropped.query = j.query;
+            dropped.title = j.title;
+            m_results.push_back(std::move(dropped));
+        }
+    }
     m_jobs.clear();
+}
+
+void NetWorker::cancelAll() {
+    LightLock_Lock(&m_lock);
+    cancelLocked(true);
     LightLock_Unlock(&m_lock);
+    LightEvent_Signal(&m_wakeEvent);
 }
 
 std::string NetWorker::progressText() const {
@@ -117,7 +185,9 @@ void NetWorker::workerLoop() {
             job = std::move(m_jobs.front());
             m_jobs.pop_front();
             hasJob = true;
-            m_cancel.store(false);
+            if (!job.cancelFlag) job.cancelFlag = std::make_shared<std::atomic<bool>>(false);
+            m_runningCancel = job.cancelFlag;
+            m_runningType = job.type;
         }
         LightLock_Unlock(&m_lock);
 
@@ -130,6 +200,10 @@ void NetWorker::workerLoop() {
 
         m_busy.store(true);
         executeJob(job);
+        LightLock_Lock(&m_lock);
+        m_runningCancel.reset();
+        m_runningType = NetJobType::None;
+        LightLock_Unlock(&m_lock);
     }
     m_busy.store(false);
     setProgressText("");
@@ -142,6 +216,8 @@ void NetWorker::executeJob(const NetJob& job) {
     res.query = job.query;
     res.title = job.title;
     res.track = job.track;
+
+    std::atomic<bool>* cancelPtr = job.cancelFlag ? job.cancelFlag.get() : nullptr;
 
     auto makeProgressCb = [&](const std::string& prefix) {
         return [this, prefix](size_t now, size_t total) {
@@ -164,45 +240,45 @@ void NetWorker::executeJob(const NetJob& job) {
     switch (job.type) {
         case NetJobType::SearchSongs: {
             setProgressText("Searching \"" + job.query + "\"...");
-            res.tracks = YtmApi::searchSongs(job.query, &res.error);
+            res.tracks = YtmApi::searchSongs(job.query, &res.error, cancelPtr);
             res.ok = res.error.empty();
             break;
         }
         case NetJobType::FetchHomeFeed: {
             setProgressText("Loading Home feed...");
-            res.tracks = YtmApi::fetchHomeFeed(&res.error);
+            res.tracks = YtmApi::fetchHomeFeed(&res.error, cancelPtr);
             res.ok = res.error.empty();
             break;
         }
         case NetJobType::FetchLibraryPlaylists: {
             setProgressText("Loading playlists...");
-            res.playlists = YtmApi::fetchLibraryPlaylists(&res.error);
+            res.playlists = YtmApi::fetchLibraryPlaylists(&res.error, cancelPtr);
             res.ok = res.error.empty();
             break;
         }
         case NetJobType::FetchPlaylistTracks: {
             setProgressText("Loading " + job.title + "...");
-            res.tracks = YtmApi::fetchPlaylistTracks(job.query, &res.error);
+            res.tracks = YtmApi::fetchPlaylistTracks(job.query, &res.error, cancelPtr);
             res.ok = res.error.empty();
             break;
         }
         case NetJobType::StreamTrack: {
             setProgressText("Buffering " + job.track.title + "...");
-            res.ok = YtmApi::downloadTrack(res.track, false, &m_cancel, &res.error,
+            res.ok = YtmApi::downloadTrack(res.track, false, cancelPtr, &res.error,
                                            makeProgressCb("Buffering"));
-            res.cancelled = m_cancel.load();
+            res.cancelled = cancelPtr && cancelPtr->load();
             break;
         }
         case NetJobType::DownloadTrack: {
             setProgressText("Downloading " + job.track.title + "...");
-            res.ok = YtmApi::downloadTrack(res.track, true, &m_cancel, &res.error,
+            res.ok = YtmApi::downloadTrack(res.track, true, cancelPtr, &res.error,
                                            makeProgressCb("DL"));
-            res.cancelled = m_cancel.load();
+            res.cancelled = cancelPtr && cancelPtr->load();
             break;
         }
         case NetJobType::DownloadPlaylist: {
             setProgressText("Loading " + job.title + "...");
-            auto tracks = YtmApi::fetchPlaylistTracks(job.query, &res.error);
+            auto tracks = YtmApi::fetchPlaylistTracks(job.query, &res.error, cancelPtr);
             res.totalCount = static_cast<int>(tracks.size());
             if (!res.error.empty() || tracks.empty()) {
                 res.ok = false;
@@ -210,14 +286,14 @@ void NetWorker::executeJob(const NetJob& job) {
             }
             int saved = 0;
             for (size_t i = 0; i < tracks.size(); ++i) {
-                if (m_stop.load() || m_cancel.load()) {
+                if (m_stop.load() || (cancelPtr && cancelPtr->load())) {
                     res.cancelled = true;
                     break;
                 }
                 std::string pfx = "DL " + std::to_string(i + 1) + "/" + std::to_string(tracks.size());
                 setProgressText(pfx + ": " + tracks[i].title);
                 std::string dlErr;
-                if (YtmApi::downloadTrack(tracks[i], true, &m_cancel, &dlErr, makeProgressCb(pfx))) {
+                if (YtmApi::downloadTrack(tracks[i], true, cancelPtr, &dlErr, makeProgressCb(pfx))) {
                     ++saved;
                 }
             }
@@ -227,13 +303,24 @@ void NetWorker::executeJob(const NetJob& job) {
         }
         case NetJobType::FetchCover: {
             // Silent background fetch (don't overwrite active toast)
-            res.coverPath = YtmApi::fetchThumbnailToCache(job.track);
+            res.coverPath = YtmApi::fetchThumbnailToCache(job.track, cancelPtr);
             res.ok = !res.coverPath.empty();
             break;
         }
         case NetJobType::FetchLyrics: {
-            res.lyrics = YtmApi::fetchSyncedLyrics(job.track);
+            res.lyrics = YtmApi::fetchSyncedLyrics(job.track, cancelPtr);
             res.ok = !res.lyrics.empty();
+            break;
+        }
+        case NetJobType::ScanSdLibrary: {
+            res.tracks = SdLibrary::scanLocalTracks();
+            res.cacheBytes = SdLibrary::getCacheSizeBytes();
+            res.ok = true;
+            break;
+        }
+        case NetJobType::FetchCacheSize: {
+            res.cacheBytes = SdLibrary::getCacheSizeBytes();
+            res.ok = true;
             break;
         }
         default:

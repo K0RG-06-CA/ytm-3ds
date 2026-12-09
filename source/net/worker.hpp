@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,12 +21,16 @@ enum class NetJobType {
     DownloadTrack,     // Permanent offline download to SD music folder
     DownloadPlaylist,  // Bulk permanent download of a playlist
     FetchCover,        // Background thumbnail download
-    FetchLyrics        // Background LRCLib synced lyrics fetch
+    FetchLyrics,       // Background LRCLib synced lyrics fetch
+    ScanSdLibrary,     // SD music scan + cache size (off main thread)
+    FetchCacheSize     // Cache directory size only (off main thread)
 };
 
 struct NetJob {
     NetJobType type = NetJobType::None;
     uint32_t seq = 0;
+    uint32_t generation = 0;
+    std::shared_ptr<std::atomic<bool>> cancelFlag;
     std::string query;          // Search query or playlist browseId
     std::string title;          // Playlist title for UI status
     Track track;                // Target track for stream/download/cover/lyrics
@@ -42,6 +47,7 @@ struct NetResult {
     std::string coverPath;
     int savedCount = 0;
     int totalCount = 0;
+    uint64_t cacheBytes = 0;
     Track track;
     std::vector<Track> tracks;
     std::vector<Playlist> playlists;
@@ -73,6 +79,7 @@ private:
     void workerLoop();
     void setProgressText(const std::string& text);
     void executeJob(const NetJob& job);
+    void cancelLocked(bool emitResults);
 
     Thread m_thread = nullptr;
     mutable LightLock m_lock{};
@@ -80,9 +87,11 @@ private:
 
     std::atomic<bool> m_started{false};
     std::atomic<bool> m_stop{false};
-    std::atomic<bool> m_cancel{false};
     std::atomic<bool> m_busy{false};
     std::atomic<uint32_t> m_nextSeq{1};
+    uint32_t m_generation = 0; // guarded by m_lock
+    std::shared_ptr<std::atomic<bool>> m_runningCancel; // guarded by m_lock
+    NetJobType m_runningType = NetJobType::None;        // guarded by m_lock
 
     std::deque<NetJob> m_jobs;
     std::vector<NetResult> m_results;

@@ -1,0 +1,3 @@
+--atlas -f rgb565 -z auto
+aero/bg_top.png
+aero/bg_bot.png

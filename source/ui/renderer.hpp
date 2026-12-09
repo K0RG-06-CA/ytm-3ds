@@ -36,6 +36,8 @@ struct RenderState {
 
     std::string searchQuery;
     std::string statusBanner;
+    bool bannerIsError = false;
+    bool sleepTimerActive = false;
     std::string cacheSizeLabel;
     bool busy = false;
 
@@ -67,6 +69,7 @@ public:
     static const char* wallpaperNameFor(AeroWallpaper wp);
 
 private:
+    void ensureAeroWallpaper(AeroWallpaper wp);
     void renderTopScreen(const RenderState& state, u32 accent);
     void renderBottomScreen(const RenderState& state, u32 accent);
     void renderTopScreenAero(const RenderState& state);
@@ -97,6 +100,7 @@ private:
     C2D_SpriteSheet m_iconSheet = nullptr;
     C2D_SpriteSheet m_aeroSheet = nullptr;
     C2D_SpriteSheet m_aeroBgSheet = nullptr;
+    int m_loadedWallpaper = -1;
     std::array<float, AudioPlayer::kVisBands> m_eqPeaks{};
     long m_lastClockMinute = -1;
     char m_cachedClock[8] = "00:00";

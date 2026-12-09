@@ -12,3 +12,4 @@ assets_src/*.png
 assets_src/svg/*.png
 proxy/cache/
 proxy/__pycache__/
+.audit_tmp/

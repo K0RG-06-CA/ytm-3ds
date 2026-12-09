@@ -60,24 +60,20 @@ bool App::init() {
     m_player.init();
     m_netWorker.start();
 
-    // Scan local SD card music library (fast header-only probe)
-    m_sdTracks = SdLibrary::scanLocalTracks();
-    if (!m_sdTracks.empty()) {
-        m_queue = m_sdTracks;
-        m_activeTab = PivotTab::SdCard;
-        m_statusBanner = "Loaded " + std::to_string(m_sdTracks.size()) + " SD tracks" +
-                         (signedIn ? " • Google signed in" : "");
-        m_statusTimerFrames = 180;
-    } else if (signedIn) {
+    // SD scan runs on the worker thread (R4): run() must reach aptMainLoop()
+    // fast so the HOME button stays responsive. Result switches to the SD
+    // tab when the scan lands, unless the user navigates first.
+    if (signedIn) {
         m_activeTab = PivotTab::Library;
         m_statusBanner = "Google account loaded";
         m_statusTimerFrames = 180;
     } else {
         m_activeTab = PivotTab::Search;
     }
+    m_sdScanInitialPending = true;
+    enqueueSdScan();
 
     updateSystemStatus();
-    refreshCacheSizeLabel();
     if (m_activeTab == PivotTab::Library && signedIn && !m_settings.offlineOnly && m_wifiConnected) {
         loadLibraryPlaylists();
     }
@@ -89,6 +85,12 @@ void App::shutdown() {
     if (!m_initialized && !m_gfxReady) return;
     m_initialized = false;
 
+    // Unhook first so no APT callback can fire into half-stopped subsystems.
+    if (m_aptHookRegistered) {
+        aptUnhook(&m_aptHookCookie);
+        m_aptHookRegistered = false;
+    }
+
     m_loginPortal.stop();
     m_netWorker.stop();
 
@@ -96,11 +98,6 @@ void App::shutdown() {
     if (m_sleepDisabled) {
         aptSetSleepAllowed(true);
         m_sleepDisabled = false;
-    }
-
-    if (m_aptHookRegistered) {
-        aptUnhook(&m_aptHookCookie);
-        m_aptHookRegistered = false;
     }
 
     SdLibrary::saveSettings(m_settings);
@@ -130,24 +127,33 @@ void App::shutdown() {
 void App::aptHookCallback(APT_HookType hook, void* param) {
     auto* self = static_cast<App*>(param);
     if (!self) return;
+    // Hook thread only records intent. All IPC and stops run on the main
+    // loop in processAptSuspend(), never from this callback context.
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) {
-        self->m_netWorker.cancelAll();
-        self->m_loginPortal.stop();
-        if (self->m_player.isPlaying() && !self->m_player.isPaused()) {
-            self->m_player.setPaused(true);
-        }
-        if (self->m_backlightsOff) {
-            self->setBacklightsOff(false);
-        }
-        self->m_manualScreenOff = false;
-        if (self->m_sleepDisabled) {
-            aptSetSleepAllowed(true);
-            self->m_sleepDisabled = false;
-        }
+        self->m_aptSuspendPending.store(true);
     } else if (hook == APTHOOK_ONRESTORE) {
-        if (self->m_backlightsOff) {
-            self->setBacklightsOff(false);
+        self->m_aptRestorePending.store(true);
+    }
+}
+
+void App::processAptSuspend() {
+    if (m_aptSuspendPending.exchange(false)) {
+        m_netWorker.cancelAll();
+        m_loginPortal.stop();
+        if (m_player.isPlaying() && !m_player.isPaused()) {
+            m_player.setPaused(true);
         }
+        if (m_backlightsOff) {
+            setBacklightsOff(false);
+        }
+        m_manualScreenOff = false;
+        if (m_sleepDisabled) {
+            aptSetSleepAllowed(true);
+            m_sleepDisabled = false;
+        }
+    }
+    if (m_aptRestorePending.exchange(false) && m_backlightsOff) {
+        setBacklightsOff(false);
     }
 }
 
@@ -298,6 +304,7 @@ void App::pollWorkerResults() {
             case NetJobType::StreamTrack:
                 if (res.seq != m_activeStreamSeq) break; // User already picked another track
                 if (res.cancelled) {
+                    m_activeStreamSeq = 0;
                     m_statusBanner = "Buffering cancelled";
                     m_statusTimerFrames = 120;
                     break;
@@ -320,7 +327,7 @@ void App::pollWorkerResults() {
                 if (res.cancelled) {
                     m_statusBanner = "Download cancelled";
                 } else if (res.ok) {
-                    m_sdTracks = SdLibrary::scanLocalTracks();
+                    enqueueSdScan();
                     m_statusBanner = "Saved to SD card for offline play!";
                 } else {
                     m_statusBanner = "Download failed: " + res.error;
@@ -329,7 +336,7 @@ void App::pollWorkerResults() {
                 break;
 
             case NetJobType::DownloadPlaylist:
-                m_sdTracks = SdLibrary::scanLocalTracks();
+                enqueueSdScan();
                 if (res.cancelled) {
                     m_statusBanner = "Cancelled after " + std::to_string(res.savedCount) + " tracks";
                 } else if (!res.error.empty()) {
@@ -352,6 +359,27 @@ void App::pollWorkerResults() {
                 if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
                     m_currentLyrics = std::move(res.lyrics);
                 }
+                break;
+
+            case NetJobType::ScanSdLibrary:
+                m_sdTracks = std::move(res.tracks);
+                setCacheSizeLabel(res.cacheBytes);
+                if (m_sdScanInitialPending) {
+                    m_sdScanInitialPending = false;
+                    if (!m_sdTracks.empty()) {
+                        m_queue = m_sdTracks;
+                        m_activeTab = PivotTab::SdCard;
+                        m_selectedIndex = 0;
+                        m_scrollOffset = 0;
+                        m_statusBanner = "Loaded " + std::to_string(m_sdTracks.size()) + " SD tracks";
+                        m_statusTimerFrames = 180;
+                    }
+                }
+                clampSelection();
+                break;
+
+            case NetJobType::FetchCacheSize:
+                setCacheSizeLabel(res.cacheBytes);
                 break;
 
             default:
@@ -412,6 +440,7 @@ void App::run() {
         bool lidClosed = m_lidClosed;
 
         // Poll non-blocking Wi-Fi login portal and background network worker results
+        processAptSuspend();
         pollLoginPortal();
         pollWorkerResults();
 
@@ -475,6 +504,20 @@ void App::run() {
         rs.queueCount = static_cast<int>(m_queue.size());
         rs.searchQuery = m_searchQuery;
         rs.statusBanner = !workerStatus.empty() ? workerStatus : m_statusBanner;
+        {
+            std::string lower = rs.statusBanner;
+            for (char& c : lower) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            }
+            rs.bannerIsError = lower.find("error") != std::string::npos ||
+                               lower.find("failed") != std::string::npos ||
+                               lower.find("invalid") != std::string::npos ||
+                               lower.find("expired") != std::string::npos ||
+                               lower.find("locked") != std::string::npos ||
+                               lower.find("could not") != std::string::npos ||
+                               lower.find("no wi-fi") != std::string::npos;
+        }
+        rs.sleepTimerActive = m_manualScreenOff;
         rs.cacheSizeLabel = m_cacheSizeLabel;
         rs.busy = m_netWorker.isBusy();
         rs.signedIn = YtmAuth::isSignedIn();
@@ -622,10 +665,9 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
         if (m_activeTab == PivotTab::Search) {
             triggerSearchKeyboard();
         } else if (m_activeTab == PivotTab::SdCard) {
-            m_sdTracks = SdLibrary::scanLocalTracks();
-            m_statusBanner = "Rescanned SD card (" + std::to_string(m_sdTracks.size()) + " tracks)";
+            enqueueSdScan();
+            m_statusBanner = "Rescanning SD card...";
             m_statusTimerFrames = 150;
-            clampSelection();
         } else if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
             if (!YtmAuth::isSignedIn()) {
                 reloadAccount();
@@ -663,12 +705,13 @@ void App::handleTouch(const touchPosition& touch) {
             tapped = std::max(0, std::min(tabCount - 1, tapped));
             switchTab(static_cast<PivotTab>(tapped));
         } else {
+            // Metro pivot draws all 6 tabs in rotated order, 52px slots from x=8.
             int activeIdx = static_cast<int>(m_activeTab);
-            if (tx > 76.0f) {
-                int offset = 1 + static_cast<int>((tx - 76.0f) / 62.0f);
-                if (offset < 1) offset = 1;
-                if (offset > 4) offset = 4;
-                switchTab(static_cast<PivotTab>((activeIdx + offset) % tabCount));
+            int slot = static_cast<int>((tx - 8.0f) / 52.0f);
+            if (slot < 0) slot = 0;
+            if (slot > tabCount - 1) slot = tabCount - 1;
+            if (slot > 0) {
+                switchTab(static_cast<PivotTab>((activeIdx + slot) % tabCount));
             }
         }
         return;
@@ -696,7 +739,7 @@ void App::handleTouch(const touchPosition& touch) {
     float listStartY = bodyY;
     int maxRows = aero ? theme::AERO_VIS_ROWS : theme::VISIBLE_ROWS;
     if (m_activeTab == PivotTab::Search) {
-        if (ty >= bodyY && ty <= bodyY + 28.0f) {
+        if (ty >= bodyY && ty <= bodyY + 30.0f) {
             triggerSearchKeyboard();
             return;
         }
@@ -749,6 +792,7 @@ void App::handleTouch(const touchPosition& touch) {
 }
 
 void App::switchTab(PivotTab tab) {
+    m_sdScanInitialPending = false;
     m_activeTab = tab;
     m_selectedIndex = 0;
     m_scrollOffset = 0;
@@ -1093,8 +1137,13 @@ void App::enqueueLyricsIfNeeded() {
     m_netWorker.enqueue(std::move(job));
 }
 
-void App::refreshCacheSizeLabel() {
-    uint64_t bytes = SdLibrary::getCacheSizeBytes();
+void App::enqueueSdScan() {
+    NetJob job;
+    job.type = NetJobType::ScanSdLibrary;
+    m_netWorker.enqueue(std::move(job));
+}
+
+void App::setCacheSizeLabel(uint64_t bytes) {
     char buf[24];
     if (bytes >= 1024ULL * 1024ULL) {
         snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
@@ -1105,6 +1154,12 @@ void App::refreshCacheSizeLabel() {
     }
     m_cacheSizeLabel = buf;
     m_cacheDirty = false;
+}
+
+void App::refreshCacheSizeLabel() {
+    NetJob job;
+    job.type = NetJobType::FetchCacheSize;
+    m_netWorker.enqueue(std::move(job));
 }
 
 const std::vector<Track>* App::currentList() const {
