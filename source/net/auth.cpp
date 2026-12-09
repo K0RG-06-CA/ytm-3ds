@@ -129,29 +129,16 @@ void YtmAuth::clear() {
     LightLock_Unlock(&g_authLock);
 }
 
-bool YtmAuth::loadFromSd() {
-    clear();
+static bool parseTextToCookies(const std::string& content, std::map<std::string, std::string>& cookies) {
+    if (content.empty() || content.size() > kMaxCookieFileBytes) return false;
 
-    struct stat st {};
-    if (stat(kCookiePath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
-        static_cast<size_t>(st.st_size) > kMaxCookieFileBytes) {
-        return false;
-    }
-
-    std::ifstream ifs(kCookiePath);
-    if (!ifs.good()) return false;
-
-    std::map<std::string, std::string> cookies;
+    std::istringstream iss(content);
     std::string line;
     bool sawNetscapeRows = false;
     std::string rawAccum;
-    size_t bytesRead = 0;
     long long now = static_cast<long long>(time(nullptr));
 
-    while (std::getline(ifs, line)) {
-        bytesRead += line.size() + 1;
-        if (bytesRead > kMaxCookieFileBytes) break;
-
+    while (std::getline(iss, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string trimmed = trimAscii(line);
         if (trimmed.empty()) continue;
@@ -160,11 +147,50 @@ bool YtmAuth::loadFromSd() {
             continue;
         }
 
+        // Handle "Copy as cURL" (-H 'cookie: ...' or -b '...') and "Copy as fetch" ("cookie": "...")
+        std::string lower = toLowerAscii(trimmed);
+        size_t cookieKey = lower.find("cookie:");
+        if (cookieKey != std::string::npos && trimmed.find('\t') == std::string::npos) {
+            std::string extracted = trimAscii(trimmed.substr(cookieKey + 7));
+            // Strip trailing quote/backslash/comma from cURL or JS fetch lines
+            while (!extracted.empty() && (extracted.back() == '\\' || extracted.back() == ',' ||
+                                          extracted.back() == '\'' || extracted.back() == '"')) {
+                extracted.pop_back();
+            }
+            parseRawCookieString(extracted, cookies);
+            continue;
+        }
+        size_t fetchKey = lower.find("\"cookie\"");
+        if (fetchKey != std::string::npos) {
+            size_t colon = trimmed.find(':', fetchKey + 8);
+            if (colon != std::string::npos) {
+                std::string extracted = trimAscii(trimmed.substr(colon + 1));
+                if (!extracted.empty() && extracted.front() == '"') extracted.erase(0, 1);
+                while (!extracted.empty() && (extracted.back() == ',' || extracted.back() == '"')) {
+                    extracted.pop_back();
+                }
+                parseRawCookieString(extracted, cookies);
+                continue;
+            }
+        }
+        if (lower.rfind("-b ", 0) == 0 || lower.rfind("--cookie ", 0) == 0) {
+            size_t sp = trimmed.find(' ');
+            std::string extracted = trimAscii(trimmed.substr(sp + 1));
+            if (!extracted.empty() && (extracted.front() == '\'' || extracted.front() == '"')) {
+                extracted.erase(0, 1);
+            }
+            while (!extracted.empty() && (extracted.back() == '\\' || extracted.back() == '\'' || extracted.back() == '"')) {
+                extracted.pop_back();
+            }
+            parseRawCookieString(extracted, cookies);
+            continue;
+        }
+
         if (line.find('\t') != std::string::npos) {
             std::vector<std::string> fields;
-            std::istringstream iss(line);
+            std::istringstream lss(line);
             std::string tok;
-            while (std::getline(iss, tok, '\t')) {
+            while (std::getline(lss, tok, '\t')) {
                 fields.push_back(tok);
             }
             if (fields.size() >= 7) {
@@ -194,11 +220,15 @@ bool YtmAuth::loadFromSd() {
     }
     zeroizeString(line);
 
-    if (!sawNetscapeRows && !rawAccum.empty()) {
+    if (!sawNetscapeRows && cookies.empty() && !rawAccum.empty()) {
         parseRawCookieString(rawAccum, cookies);
     }
     zeroizeString(rawAccum);
+    return !cookies.empty();
+}
 
+bool YtmAuth::commitCookies(void* cookieMapPtr) {
+    auto& cookies = *static_cast<std::map<std::string, std::string>*>(cookieMapPtr);
     if (cookies.empty()) return false;
 
     auto it = cookies.find("SAPISID");
@@ -223,6 +253,93 @@ bool YtmAuth::loadFromSd() {
     s_signedIn = true;
     LightLock_Unlock(&g_authLock);
     return true;
+}
+
+bool YtmAuth::loadFromSd() {
+    clear();
+
+    struct stat st {};
+    if (stat(kCookiePath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        static_cast<size_t>(st.st_size) > kMaxCookieFileBytes) {
+        return false;
+    }
+
+    std::ifstream ifs(kCookiePath, std::ios::binary);
+    if (!ifs.good()) return false;
+    std::string content(static_cast<size_t>(st.st_size), '\0');
+    ifs.read(&content[0], st.st_size);
+    content.resize(static_cast<size_t>(ifs.gcount()));
+
+    std::map<std::string, std::string> cookies;
+    bool parsed = parseTextToCookies(content, cookies);
+    zeroizeString(content);
+    if (!parsed) return false;
+    return commitCookies(&cookies);
+}
+
+bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError) {
+    if (rawInput.empty() || rawInput.size() > kMaxCookieFileBytes) {
+        if (outError) *outError = "Cookie input is empty or too large (max 64 KB)";
+        return false;
+    }
+
+    std::map<std::string, std::string> cookies;
+    if (!parseTextToCookies(rawInput, cookies)) {
+        if (outError) *outError = "No valid cookies found. Paste a Cookie header, Copy as cURL, or cookies.txt.";
+        return false;
+    }
+
+    auto it = cookies.find("SAPISID");
+    if (it == cookies.end()) it = cookies.find("__Secure-3PAPISID");
+    if (it == cookies.end() || !isValidCookieValue(it->second)) {
+        for (auto& kv : cookies) zeroizeString(kv.second);
+        if (outError) *outError = "Missing SAPISID / __Secure-3PAPISID. Make sure you are signed in to music.youtube.com.";
+        return false;
+    }
+
+    // Build normalized Cookie header to persist cleanly to SD card
+    std::string normalized = "Cookie: ";
+    bool first = true;
+    for (const auto& kv : cookies) {
+        if (!first) normalized += "; ";
+        normalized += kv.first + "=" + kv.second;
+        first = false;
+    }
+    normalized += "\n";
+
+    std::string tmpPath = std::string(kCookiePath) + ".tmp";
+    FILE* fp = fopen(tmpPath.c_str(), "wb");
+    if (!fp) {
+        zeroizeString(normalized);
+        for (auto& kv : cookies) zeroizeString(kv.second);
+        if (outError) *outError = "Could not write cookies.txt to SD card";
+        return false;
+    }
+    size_t wrote = fwrite(normalized.data(), 1, normalized.size(), fp);
+    fclose(fp);
+    zeroizeString(normalized);
+
+    if (wrote == 0) {
+        remove(tmpPath.c_str());
+        for (auto& kv : cookies) zeroizeString(kv.second);
+        if (outError) *outError = "Failed writing cookies.txt to SD card";
+        return false;
+    }
+    remove(kCookiePath);
+    if (rename(tmpPath.c_str(), kCookiePath) != 0) {
+        remove(tmpPath.c_str());
+        for (auto& kv : cookies) zeroizeString(kv.second);
+        if (outError) *outError = "Failed saving cookies.txt to SD card";
+        return false;
+    }
+
+    clear();
+    return commitCookies(&cookies);
+}
+
+void YtmAuth::signOut() {
+    clear();
+    remove(kCookiePath);
 }
 
 bool YtmAuth::isSignedIn() {

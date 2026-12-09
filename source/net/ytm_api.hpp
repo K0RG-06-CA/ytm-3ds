@@ -2,6 +2,8 @@
 
 #include "models.hpp"
 #include <atomic>
+#include <cstddef>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -27,7 +29,8 @@ public:
     static bool downloadTrack(Track& track,
                               bool savePermanent,
                               std::atomic<bool>* cancelFlag = nullptr,
-                              std::string* outError = nullptr);
+                              std::string* outError = nullptr,
+                              std::function<void(size_t, size_t)> onProgress = nullptr);
 
     // Fetches synced lyrics from LRCLib (with local .lrc fallback/cache)
     static std::vector<LyricLine> fetchSyncedLyrics(const Track& track);

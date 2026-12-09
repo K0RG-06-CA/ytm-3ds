@@ -1,7 +1,6 @@
 #include "app.hpp"
 #include "net/auth.hpp"
 #include "net/http.hpp"
-#include "net/ytm_api.hpp"
 #include "storage/sd_library.hpp"
 #include "ui/theme.hpp"
 
@@ -25,8 +24,9 @@ App::~App() {
 bool App::init() {
     if (m_initialized) return true;
 
-    // Enable New 3DS / New 2DS XL 804 MHz CPU + L2 cache speedup
+    // Enable New 3DS / New 2DS XL 804 MHz CPU + L2 cache speedup and background CPU budget
     osSetSpeedupEnable(true);
+    APT_SetAppCpuTimeLimit(30);
     srand(static_cast<unsigned>(osGetTime()));
 
     gfxInitDefault();
@@ -57,8 +57,9 @@ bool App::init() {
         return false;
     }
     m_player.init();
+    m_netWorker.start();
 
-    // Scan local SD card music library immediately for instant offline playback
+    // Scan local SD card music library (fast header-only probe)
     m_sdTracks = SdLibrary::scanLocalTracks();
     if (!m_sdTracks.empty()) {
         m_queue = m_sdTracks;
@@ -68,7 +69,7 @@ bool App::init() {
         m_statusTimerFrames = 180;
     } else if (signedIn) {
         m_activeTab = PivotTab::Library;
-        m_statusBanner = "Google account loaded from cookies.txt";
+        m_statusBanner = "Google account loaded";
         m_statusTimerFrames = 180;
     } else {
         m_activeTab = PivotTab::Search;
@@ -83,6 +84,9 @@ bool App::init() {
 void App::shutdown() {
     if (!m_initialized && !m_gfxReady) return;
     m_initialized = false;
+
+    m_loginPortal.stop();
+    m_netWorker.stop();
 
     setBacklightsOff(false);
     if (m_sleepDisabled) {
@@ -124,7 +128,6 @@ void App::aptHookCallback(APT_HookType hook, void* param) {
     auto* self = static_cast<App*>(param);
     if (!self) return;
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) {
-        // Unconditionally restore LCD backlights & sleep so HOME menu is never black
         if (self->m_gspLcdReady && self->m_backlightsOff) {
             GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
             self->m_backlightsOff = false;
@@ -153,7 +156,6 @@ void App::setBacklightsOff(bool off) {
 
 void App::updatePocketMode(bool lidClosed) {
     bool audioActive = m_player.isPlaying();
-    // Auto-clear manual screen-off if playback has stopped so we never leak sleep-lock
     if (!audioActive && m_manualScreenOff) {
         m_manualScreenOff = false;
     }
@@ -164,7 +166,6 @@ void App::updatePocketMode(bool lidClosed) {
         m_sleepDisabled = keepAwake;
     }
 
-    // Only manually cut backlights when staying awake (lid closed while playing, or manual screen-off while playing)
     bool shouldCutLcd = (lidClosed && keepAwake) || (m_manualScreenOff && audioActive);
     setBacklightsOff(shouldCutLcd);
 }
@@ -189,6 +190,188 @@ void App::updateSystemStatus() {
     }
 }
 
+void App::pollLoginPortal() {
+    if (!m_loginPortal.isRunning()) return;
+    std::string msg;
+    LoginPortalEvent ev = m_loginPortal.poll(&msg);
+    if (ev == LoginPortalEvent::SignedIn) {
+        m_playlists.clear();
+        m_homeTracks.clear();
+        m_inPlaylistDetail = false;
+        m_statusBanner = "Signed in! Loading playlists...";
+        m_statusTimerFrames = 180;
+        if (!m_settings.offlineOnly && m_wifiConnected) {
+            loadLibraryPlaylists();
+        }
+    } else if (ev == LoginPortalEvent::Error && !msg.empty()) {
+        m_statusBanner = msg;
+        m_statusTimerFrames = 180;
+    }
+}
+
+void App::pollWorkerResults() {
+    auto results = m_netWorker.takeResults();
+    for (auto& res : results) {
+        switch (res.type) {
+            case NetJobType::SearchSongs:
+                m_searchTracks = std::move(res.tracks);
+                if (m_activeTab == PivotTab::Search) {
+                    m_selectedIndex = 0;
+                    m_scrollOffset = 0;
+                }
+                if (!res.error.empty()) {
+                    m_statusBanner = "Search failed: " + res.error;
+                } else if (m_searchTracks.empty()) {
+                    m_statusBanner = "No songs found";
+                } else {
+                    m_statusBanner = "Found " + std::to_string(m_searchTracks.size()) + " songs";
+                }
+                m_statusTimerFrames = 180;
+                break;
+
+            case NetJobType::FetchHomeFeed:
+                m_homeTracks = std::move(res.tracks);
+                if (m_activeTab == PivotTab::Home) {
+                    m_selectedIndex = 0;
+                    m_scrollOffset = 0;
+                }
+                if (!res.error.empty()) {
+                    m_statusBanner = "Home feed error: " + res.error;
+                } else {
+                    m_statusBanner = "Loaded " + std::to_string(m_homeTracks.size()) +
+                                     (YtmAuth::isSignedIn() ? " personalized tracks" : " chart tracks");
+                }
+                m_statusTimerFrames = 180;
+                break;
+
+            case NetJobType::FetchLibraryPlaylists:
+                m_playlists = std::move(res.playlists);
+                if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
+                    m_selectedIndex = 0;
+                    m_scrollOffset = 0;
+                }
+                if (!res.error.empty()) {
+                    m_statusBanner = "Library error: " + res.error;
+                } else {
+                    m_statusBanner = "Synced " + std::to_string(m_playlists.size()) + " playlists";
+                }
+                m_statusTimerFrames = 180;
+                break;
+
+            case NetJobType::FetchPlaylistTracks:
+                if (!res.error.empty()) {
+                    m_statusBanner = "Playlist error: " + res.error;
+                    m_statusTimerFrames = 180;
+                } else {
+                    m_playlistTracks = std::move(res.tracks);
+                    m_openPlaylistTitle = res.title;
+                    m_inPlaylistDetail = true;
+                    m_activeTab = PivotTab::Library;
+                    m_selectedIndex = 0;
+                    m_scrollOffset = 0;
+                    m_statusBanner = "Loaded " + std::to_string(m_playlistTracks.size()) + " tracks";
+                    m_statusTimerFrames = 150;
+                }
+                break;
+
+            case NetJobType::StreamTrack:
+                if (res.seq != m_activeStreamSeq) break; // User already picked another track
+                if (res.cancelled) {
+                    m_statusBanner = "Buffering cancelled";
+                    m_statusTimerFrames = 120;
+                    break;
+                }
+                if (!res.ok) {
+                    m_statusBanner = "Stream error: " + res.error;
+                    m_statusTimerFrames = 240;
+                    break;
+                }
+                m_cacheDirty = true;
+                m_currentTrack = res.track;
+                if (m_queueIndex >= 0 && m_queueIndex < static_cast<int>(m_queue.size()) &&
+                    m_queue[m_queueIndex].id == res.track.id) {
+                    m_queue[m_queueIndex] = res.track;
+                }
+                startPlaybackLocal(res.track);
+                break;
+
+            case NetJobType::DownloadTrack:
+                if (res.cancelled) {
+                    m_statusBanner = "Download cancelled";
+                } else if (res.ok) {
+                    m_sdTracks = SdLibrary::scanLocalTracks();
+                    m_statusBanner = "Saved to SD card for offline play!";
+                } else {
+                    m_statusBanner = "Download failed: " + res.error;
+                }
+                m_statusTimerFrames = 200;
+                break;
+
+            case NetJobType::DownloadPlaylist:
+                m_sdTracks = SdLibrary::scanLocalTracks();
+                if (res.cancelled) {
+                    m_statusBanner = "Cancelled after " + std::to_string(res.savedCount) + " tracks";
+                } else if (!res.error.empty()) {
+                    m_statusBanner = "Playlist error: " + res.error;
+                } else {
+                    m_statusBanner = "Saved " + std::to_string(res.savedCount) + "/" +
+                                     std::to_string(res.totalCount) + " tracks from " + res.title;
+                }
+                m_statusTimerFrames = 240;
+                break;
+
+            case NetJobType::FetchCover:
+                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
+                    m_cacheDirty = true;
+                    m_coverArt.loadFromJpegFile(res.coverPath);
+                }
+                break;
+
+            case NetJobType::FetchLyrics:
+                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
+                    m_currentLyrics = std::move(res.lyrics);
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+}
+
+void App::startLoginPortal() {
+    if (m_settings.offlineOnly) {
+        m_statusBanner = "Disable Offline Only in Config first";
+        m_statusTimerFrames = 180;
+        return;
+    }
+    if (!m_wifiConnected || !m_socReady) {
+        m_statusBanner = "Connect to Wi-Fi to use Wi-Fi Sign-In";
+        m_statusTimerFrames = 180;
+        return;
+    }
+    if (m_loginPortal.start(8080)) {
+        m_activeTab = PivotTab::Library;
+        m_inPlaylistDetail = false;
+        m_statusBanner = "Open " + m_loginPortal.url() + " on phone/PC";
+        m_statusTimerFrames = 240;
+    } else {
+        m_statusBanner = "Could not start Wi-Fi portal (check Wi-Fi)";
+        m_statusTimerFrames = 180;
+    }
+}
+
+void App::signOutAccount() {
+    m_loginPortal.stop();
+    YtmAuth::signOut();
+    m_playlists.clear();
+    m_playlistTracks.clear();
+    m_homeTracks.clear();
+    m_inPlaylistDetail = false;
+    m_statusBanner = "Signed out of Google account";
+    m_statusTimerFrames = 180;
+}
+
 void App::run() {
     while (aptMainLoop()) {
         hidScanInput();
@@ -206,6 +389,10 @@ void App::run() {
             }
         }
         bool lidClosed = m_lidClosed;
+
+        // Poll non-blocking Wi-Fi login portal and background network worker results
+        pollLoginPortal();
+        pollWorkerResults();
 
         // Auto-advance when track finishes naturally
         if (m_player.hasFinished()) {
@@ -243,6 +430,8 @@ void App::run() {
             continue;
         }
 
+        std::string workerStatus = m_netWorker.progressText();
+
         RenderState rs;
         rs.activeTab = m_activeTab;
         rs.selectedIndex = m_selectedIndex;
@@ -264,9 +453,13 @@ void App::run() {
         rs.queueIndex = m_queueIndex;
         rs.queueCount = static_cast<int>(m_queue.size());
         rs.searchQuery = m_searchQuery;
-        rs.statusBanner = m_statusBanner;
+        rs.statusBanner = !workerStatus.empty() ? workerStatus : m_statusBanner;
         rs.cacheSizeLabel = m_cacheSizeLabel;
+        rs.busy = m_netWorker.isBusy();
         rs.signedIn = YtmAuth::isSignedIn();
+        rs.loginPortalActive = m_loginPortal.isRunning();
+        rs.loginPortalUrl = m_loginPortal.url();
+        rs.loginPortalPin = m_loginPortal.pin();
         rs.wifiConnected = m_wifiConnected;
         rs.batteryPercent = m_batteryPercent;
         rs.charging = m_charging;
@@ -303,16 +496,30 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
     if (kDown & KEY_Y) {
         m_showLyrics = !m_showLyrics;
         if (m_showLyrics) {
-            fetchLyricsIfNeeded();
+            enqueueLyricsIfNeeded();
         }
     }
 
-    // Back out of opened playlist (B)
-    if ((kDown & KEY_B) && m_activeTab == PivotTab::Library && m_inPlaylistDetail) {
-        m_inPlaylistDetail = false;
-        m_selectedIndex = 0;
-        m_scrollOffset = 0;
-        return;
+    // B: cancel Wi-Fi login portal, cancel active download, or back out of playlist
+    if (kDown & KEY_B) {
+        if (m_loginPortal.isRunning()) {
+            m_loginPortal.stop();
+            m_statusBanner = "Wi-Fi Sign-In cancelled";
+            m_statusTimerFrames = 120;
+            return;
+        }
+        if (m_netWorker.isBusy()) {
+            m_netWorker.cancelAll();
+            m_statusBanner = "Cancelling...";
+            m_statusTimerFrames = 120;
+            return;
+        }
+        if (m_activeTab == PivotTab::Library && m_inPlaylistDetail) {
+            m_inPlaylistDetail = false;
+            m_selectedIndex = 0;
+            m_scrollOffset = 0;
+            return;
+        }
     }
 
     // Play / Pause (START)
@@ -389,7 +596,7 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
         activateSelectedItem();
     }
 
-    // X: Search keyboard / Rescan SD / Download Playlist / Download Track
+    // X: Search keyboard / Rescan SD / Reload SD cookies / Download Playlist / Download Track
     if (kDown & KEY_X) {
         if (m_activeTab == PivotTab::Search) {
             triggerSearchKeyboard();
@@ -399,15 +606,23 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
             m_statusTimerFrames = 150;
             clampSelection();
         } else if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
-            downloadSelectedPlaylist();
+            if (!YtmAuth::isSignedIn()) {
+                reloadAccount();
+            } else {
+                downloadSelectedPlaylist();
+            }
         } else {
             downloadSelectedTrack();
         }
     }
 
-    // Touch screen handling (edge-triggered tap)
+    // Touch screen handling (edge-triggered tap + continuous scrollbar drag)
     bool touchDown = (kHeld & KEY_TOUCH) != 0;
     if (touchDown && !m_prevTouchDown) {
+        handleTouch(touch);
+    } else if (touchDown && m_prevTouchDown && touch.px >= 292 &&
+               touch.py >= static_cast<u16>(theme::AERO_LIST_TOP) &&
+               touch.py < static_cast<u16>(theme::BOT_HEIGHT - theme::BOT_APPBAR_H)) {
         handleTouch(touch);
     }
     m_prevTouchDown = touchDown;
@@ -418,7 +633,7 @@ void App::handleTouch(const touchPosition& touch) {
     float ty = static_cast<float>(touch.py);
     bool aero = (m_settings.uiTheme == UiTheme::WinVista);
 
-    // 1. Top Tab Bar (Direct 6-tab Aero bar or Sliding Metro Pivot Header)
+    // 1. Top Tab Bar
     float tabBarH = aero ? theme::AERO_TAB_H : theme::BOT_PIVOT_H;
     if (ty <= tabBarH) {
         int tabCount = static_cast<int>(PivotTab::Count);
@@ -454,7 +669,7 @@ void App::handleTouch(const touchPosition& touch) {
         return;
     }
 
-    // 3. Sub-header taps (Search box or Playlist back bar)
+    // 3. Sub-header taps (Search box, Playlist back bar, or Library Sign-In)
     float bodyY = aero ? theme::AERO_LIST_TOP : (theme::BOT_PIVOT_H + 4.0f);
     float rowH  = aero ? theme::AERO_ROW_H : theme::ROW_HEIGHT;
     float listStartY = bodyY;
@@ -476,16 +691,32 @@ void App::handleTouch(const touchPosition& touch) {
         listStartY = aero ? theme::AERO_LIST_SUB_Y : (bodyY + 28.0f);
         maxRows = aero ? theme::AERO_SUB_ROWS : 3;
     } else if (m_activeTab == PivotTab::Library && !YtmAuth::isSignedIn()) {
-        reloadAccount();
+        if (!m_loginPortal.isRunning()) {
+            startLoginPortal();
+        }
         return;
     }
 
-    // 4. List row tap
+    // 4. Right-edge Scrollbar tap/drag (Win Vista)
+    int count = currentListCount();
+    if (aero && tx >= 292.0f && ty >= listStartY && ty < barTop && count > maxRows) {
+        float ratio = (ty - listStartY) / std::max(1.0f, (barTop - 8.0f) - listStartY);
+        ratio = std::max(0.0f, std::min(1.0f, ratio));
+        int maxOff = count - maxRows;
+        m_scrollOffset = static_cast<int>(ratio * static_cast<float>(maxOff) + 0.5f);
+        m_selectedIndex = std::min(count - 1, std::max(m_scrollOffset, m_selectedIndex));
+        if (m_selectedIndex >= m_scrollOffset + maxRows) {
+            m_selectedIndex = m_scrollOffset + maxRows - 1;
+        }
+        return;
+    }
+
+    // 5. List row tap
     if (ty >= listStartY) {
         int row = static_cast<int>((ty - listStartY) / rowH);
         if (row >= 0 && row < maxRows) {
             int idx = m_scrollOffset + row;
-            if (idx >= 0 && idx < currentListCount()) {
+            if (idx >= 0 && idx < count) {
                 m_selectedIndex = idx;
                 activateSelectedItem();
             }
@@ -520,7 +751,13 @@ void App::activateSelectedItem() {
                 m_settings.wallpaper = static_cast<AeroWallpaper>(next);
                 break;
             }
-            case 2: reloadAccount(); return;
+            case 2:
+                if (YtmAuth::isSignedIn()) {
+                    signOutAccount();
+                } else {
+                    startLoginPortal();
+                }
+                return;
             case 3: m_settings.pocketModeEnabled = !m_settings.pocketModeEnabled; break;
             case 4: m_settings.pocketShoulderSkip = !m_settings.pocketShoulderSkip; break;
             case 5: m_settings.offlineOnly = !m_settings.offlineOnly; break;
@@ -543,7 +780,9 @@ void App::activateSelectedItem() {
 
     if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
         if (!YtmAuth::isSignedIn()) {
-            reloadAccount();
+            if (!m_loginPortal.isRunning()) {
+                startLoginPortal();
+            }
             return;
         }
         if (m_playlists.empty()) {
@@ -586,28 +825,25 @@ void App::playTrack(Track track) {
     m_currentLyrics.clear();
     m_lyricsFetchedOnline = false;
 
-    // If online track is not cached yet, download to SD cache first
+    // If online track is not cached yet, buffer asynchronously on background worker
     if (track.localPath.empty() && track.source == TrackSource::YouTubeMusic) {
         if (m_settings.offlineOnly || !m_wifiConnected) {
             m_statusBanner = "Offline mode: track not cached on SD";
             m_statusTimerFrames = 180;
             return;
         }
-        renderImmediateFrame("Buffering from YouTube Music...");
-
-        std::string err;
-        if (!YtmApi::downloadTrack(track, false, nullptr, &err)) {
-            m_statusBanner = "Stream error: " + err;
-            m_statusTimerFrames = 240;
-            return;
-        }
-        m_cacheDirty = true;
-        m_currentTrack = track;
-        if (m_queueIndex >= 0 && m_queueIndex < static_cast<int>(m_queue.size())) {
-            m_queue[m_queueIndex] = track;
-        }
+        NetJob job;
+        job.type = NetJobType::StreamTrack;
+        job.track = track;
+        m_activeStreamSeq = m_netWorker.enqueue(std::move(job));
+        return;
     }
 
+    m_activeStreamSeq = 0;
+    startPlaybackLocal(track);
+}
+
+void App::startPlaybackLocal(const Track& track) {
     if (!m_player.playFile(track.localPath, track.format)) {
         m_statusBanner = "Playback failed (check audio format)";
         m_statusTimerFrames = 200;
@@ -615,21 +851,23 @@ void App::playTrack(Track track) {
     }
 
     m_statusBanner.clear();
+    m_statusTimerFrames = 0;
 
     // Load local/cached cover art and local .lrc immediately (zero network wait)
-    loadCoverArtForTrack(track, false);
+    loadCoverArtLocal(track);
     m_currentLyrics = SdLibrary::loadLyricsForTrack(track);
 
-    // Paint the playing track immediately before any optional online cover/lyrics fetch
-    renderImmediateFrame("");
-
+    // Fetch uncached cover art in the background without blocking UI
     if (!m_coverArt.isLoaded() && track.source == TrackSource::YouTubeMusic &&
         !m_settings.offlineOnly && m_wifiConnected) {
-        loadCoverArtForTrack(track, true);
+        NetJob covJob;
+        covJob.type = NetJobType::FetchCover;
+        covJob.track = track;
+        m_netWorker.enqueue(std::move(covJob));
     }
 
     if (m_showLyrics) {
-        fetchLyricsIfNeeded();
+        enqueueLyricsIfNeeded();
     }
 }
 
@@ -668,7 +906,7 @@ void App::prevTrack() {
 
 void App::triggerSearchKeyboard() {
     if (m_settings.offlineOnly) {
-        m_statusBanner = "Disable Offline SD-Only Mode in Settings to search";
+        m_statusBanner = "Disable Offline Only in Config to search";
         m_statusTimerFrames = 180;
         return;
     }
@@ -689,21 +927,10 @@ void App::triggerSearchKeyboard() {
     SwkbdButton btn = swkbdInputText(&swkbd, buf, sizeof(buf));
     if (btn == SWKBD_BUTTON_RIGHT && buf[0] != '\0') {
         m_searchQuery = buf;
-        renderImmediateFrame("Searching \"" + m_searchQuery + "\"...");
-
-        std::string err;
-        m_searchTracks = YtmApi::searchSongs(m_searchQuery, &err);
-        m_selectedIndex = 0;
-        m_scrollOffset = 0;
-
-        if (!err.empty()) {
-            m_statusBanner = "Search failed: " + err;
-        } else if (m_searchTracks.empty()) {
-            m_statusBanner = "No songs found";
-        } else {
-            m_statusBanner = "Found " + std::to_string(m_searchTracks.size()) + " songs";
-        }
-        m_statusTimerFrames = 180;
+        NetJob job;
+        job.type = NetJobType::SearchSongs;
+        job.query = m_searchQuery;
+        m_netWorker.enqueue(std::move(job));
     }
 }
 
@@ -713,24 +940,14 @@ void App::loadHomeFeed() {
         m_statusTimerFrames = 180;
         return;
     }
-    renderImmediateFrame("Loading Home feed...");
-    std::string err;
-    m_homeTracks = YtmApi::fetchHomeFeed(&err);
-    m_selectedIndex = 0;
-    m_scrollOffset = 0;
-    if (!err.empty()) {
-        m_statusBanner = "Home feed error: " + err;
-    } else {
-        m_statusBanner = "Loaded " + std::to_string(m_homeTracks.size()) +
-                         (YtmAuth::isSignedIn() ? " personalized tracks" : " chart tracks");
-    }
-    m_statusTimerFrames = 180;
+    NetJob job;
+    job.type = NetJobType::FetchHomeFeed;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::loadLibraryPlaylists() {
     if (!YtmAuth::isSignedIn()) {
-        m_statusBanner = "Place cookies.txt in /3ds/ytm-3ds/ first";
-        m_statusTimerFrames = 180;
+        startLoginPortal();
         return;
     }
     if (m_settings.offlineOnly || !m_wifiConnected) {
@@ -738,17 +955,9 @@ void App::loadLibraryPlaylists() {
         m_statusTimerFrames = 180;
         return;
     }
-    renderImmediateFrame("Loading playlists...");
-    std::string err;
-    m_playlists = YtmApi::fetchLibraryPlaylists(&err);
-    m_selectedIndex = 0;
-    m_scrollOffset = 0;
-    if (!err.empty()) {
-        m_statusBanner = "Library error: " + err;
-    } else {
-        m_statusBanner = "Synced " + std::to_string(m_playlists.size()) + " playlists";
-    }
-    m_statusTimerFrames = 180;
+    NetJob job;
+    job.type = NetJobType::FetchLibraryPlaylists;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::openPlaylist(int index) {
@@ -758,23 +967,12 @@ void App::openPlaylist(int index) {
         m_statusTimerFrames = 180;
         return;
     }
-
     const Playlist& pl = m_playlists[index];
-    renderImmediateFrame("Loading " + pl.title + "...");
-    std::string err;
-    m_playlistTracks = YtmApi::fetchPlaylistTracks(pl.browseId, &err);
-    if (!err.empty()) {
-        m_statusBanner = "Playlist error: " + err;
-        m_statusTimerFrames = 180;
-        return;
-    }
-
-    m_openPlaylistTitle = pl.title;
-    m_inPlaylistDetail = true;
-    m_selectedIndex = 0;
-    m_scrollOffset = 0;
-    m_statusBanner = "Loaded " + std::to_string(m_playlistTracks.size()) + " tracks";
-    m_statusTimerFrames = 150;
+    NetJob job;
+    job.type = NetJobType::FetchPlaylistTracks;
+    job.query = pl.browseId;
+    job.title = pl.title;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::downloadSelectedTrack() {
@@ -791,15 +989,10 @@ void App::downloadSelectedTrack() {
         m_statusTimerFrames = 150;
         return;
     }
-    renderImmediateFrame("Downloading " + tr.title + "...");
-    std::string err;
-    if (YtmApi::downloadTrack(tr, true, nullptr, &err)) {
-        m_sdTracks = SdLibrary::scanLocalTracks();
-        m_statusBanner = "Saved to SD card for offline play!";
-    } else {
-        m_statusBanner = "Download failed: " + err;
-    }
-    m_statusTimerFrames = 200;
+    NetJob job;
+    job.type = NetJobType::DownloadTrack;
+    job.track = tr;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::downloadSelectedPlaylist() {
@@ -812,132 +1005,56 @@ void App::downloadSelectedPlaylist() {
         m_statusTimerFrames = 150;
         return;
     }
-
     const Playlist& pl = m_playlists[m_selectedIndex];
-    renderImmediateFrame("Loading " + pl.title + "...");
-    std::string err;
-    auto tracks = YtmApi::fetchPlaylistTracks(pl.browseId, &err);
-    if (!err.empty() || tracks.empty()) {
-        m_statusBanner = err.empty() ? "Playlist is empty" : ("Playlist error: " + err);
-        m_statusTimerFrames = 180;
-        return;
-    }
-
-    int saved = 0;
-    for (size_t i = 0; i < tracks.size(); ++i) {
-        if (!aptMainLoop()) break;
-        hidScanInput();
-        if (hidKeysHeld() & KEY_B) {
-            m_statusBanner = "Cancelled after " + std::to_string(saved) + " tracks";
-            break;
-        }
-        renderImmediateFrame("DL " + std::to_string(i + 1) + "/" + std::to_string(tracks.size()) +
-                             ": " + tracks[i].title + " (hold B)");
-
-        std::string dlErr;
-        if (YtmApi::downloadTrack(tracks[i], true, nullptr, &dlErr)) {
-            ++saved;
-        }
-    }
-
-    m_sdTracks = SdLibrary::scanLocalTracks();
-    m_statusBanner = "Saved " + std::to_string(saved) + "/" + std::to_string(tracks.size()) +
-                     " tracks from " + pl.title;
-    m_statusTimerFrames = 240;
+    NetJob job;
+    job.type = NetJobType::DownloadPlaylist;
+    job.query = pl.browseId;
+    job.title = pl.title;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::reloadAccount() {
     if (YtmAuth::loadFromSd()) {
+        m_loginPortal.stop();
         m_playlists.clear();
         m_homeTracks.clear();
         m_inPlaylistDetail = false;
-        m_statusBanner = "Signed in via sdmc:/3ds/ytm-3ds/cookies.txt";
+        m_statusBanner = "Signed in via SD cookies.txt";
         if (!m_settings.offlineOnly && m_wifiConnected) {
             loadLibraryPlaylists();
         }
     } else {
-        m_statusBanner = "No valid SAPISID in sdmc:/3ds/ytm-3ds/cookies.txt";
+        m_statusBanner = "No valid cookies.txt on SD (press A for Wi-Fi Sign-In)";
     }
     m_statusTimerFrames = 200;
 }
 
-void App::loadCoverArtForTrack(const Track& track, bool allowNetwork) {
-    if (!allowNetwork) {
-        m_coverArt.clear();
+void App::loadCoverArtLocal(const Track& track) {
+    m_coverArt.clear();
 
-        // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline!)
-        if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
-            if (m_coverArt.loadFromMp3File(track.localPath)) {
-                return;
-            }
+    // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline)
+    if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
+        if (m_coverArt.loadFromMp3File(track.localPath)) {
+            return;
         }
-
-        // 2. Cached JPEG thumbnail on SD card
-        if (!track.id.empty()) {
-            std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
-                                    SdLibrary::sanitizeFilename(track.id) + ".jpg";
-            if (m_coverArt.loadFromJpegFile(cachedJpg)) {
-                return;
-            }
-        }
-        return;
     }
 
-    // 3. Download thumbnail from YouTube Music if online
-    if (!m_settings.offlineOnly && m_wifiConnected && track.source == TrackSource::YouTubeMusic) {
-        std::string jpgPath = YtmApi::fetchThumbnailToCache(track);
-        if (!jpgPath.empty()) {
-            m_cacheDirty = true;
-            m_coverArt.loadFromJpegFile(jpgPath);
-        }
+    // 2. Cached JPEG thumbnail on SD card
+    if (!track.id.empty()) {
+        std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
+                                SdLibrary::sanitizeFilename(track.id) + ".jpg";
+        m_coverArt.loadFromJpegFile(cachedJpg);
     }
 }
 
-void App::fetchLyricsIfNeeded() {
+void App::enqueueLyricsIfNeeded() {
     if (!m_hasTrack || !m_currentLyrics.empty() || m_lyricsFetchedOnline) return;
     if (m_settings.offlineOnly || !m_wifiConnected) return;
     m_lyricsFetchedOnline = true;
-    renderImmediateFrame("Fetching synced lyrics...");
-    m_currentLyrics = YtmApi::fetchSyncedLyrics(m_currentTrack);
-    m_statusBanner.clear();
-    m_statusTimerFrames = 0;
-}
-
-void App::renderImmediateFrame(const std::string& banner) {
-    if (!banner.empty()) {
-        m_statusBanner = banner;
-        m_statusTimerFrames = 300;
-    }
-    if (m_backlightsOff || !m_rendererReady) return;
-    RenderState rs{};
-    rs.activeTab = m_activeTab;
-    rs.selectedIndex = m_selectedIndex;
-    rs.scrollOffset = m_scrollOffset;
-    rs.showLyrics = m_showLyrics;
-    rs.hasTrack = m_hasTrack;
-    rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
-    rs.coverArt = &m_coverArt;
-    rs.currentLyrics = &m_currentLyrics;
-    rs.playing = m_player.isPlaying();
-    rs.paused = m_player.isPaused();
-    rs.elapsedSec = m_player.getPositionSec();
-    rs.durationSec = m_player.getDurationSec();
-    rs.visLevels = m_player.getVisualizerLevels();
-    rs.visibleTracks = currentList();
-    rs.visiblePlaylists = &m_playlists;
-    rs.inPlaylistDetail = m_inPlaylistDetail;
-    rs.openPlaylistTitle = m_openPlaylistTitle;
-    rs.queueIndex = m_queueIndex;
-    rs.queueCount = static_cast<int>(m_queue.size());
-    rs.searchQuery = m_searchQuery;
-    rs.statusBanner = m_statusBanner;
-    rs.cacheSizeLabel = m_cacheSizeLabel;
-    rs.signedIn = YtmAuth::isSignedIn();
-    rs.wifiConnected = m_wifiConnected;
-    rs.batteryPercent = m_batteryPercent;
-    rs.charging = m_charging;
-    rs.settings = m_settings;
-    m_renderer.render(rs);
+    NetJob job;
+    job.type = NetJobType::FetchLyrics;
+    job.track = m_currentTrack;
+    m_netWorker.enqueue(std::move(job));
 }
 
 void App::refreshCacheSizeLabel() {

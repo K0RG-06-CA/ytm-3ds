@@ -9,8 +9,12 @@ class YtmAuth {
 public:
     static constexpr const char* kCookiePath = "sdmc:/3ds/ytm-3ds/cookies.txt";
 
-    // Loads cookies.txt (supports both Netscape cookies.txt and raw Cookie header format)
+    // Loads cookies.txt (supports Netscape cookies.txt, raw Cookie header, or cURL/fetch snippets)
     static bool loadFromSd();
+    // Parses raw cookie/cURL/Netscape text, saves to SD card, and signs in on success
+    static bool saveAndLoadRaw(const std::string& rawInput, std::string* outError = nullptr);
+    // Securely zeroes in-memory secrets and deletes cookies.txt from SD
+    static void signOut();
     // Securely zeroes in-memory cookie/SAPISID secrets
     static void clear();
 
@@ -21,6 +25,7 @@ public:
     static std::vector<std::string> buildAuthHeaders();
 
 private:
+    static bool commitCookies(void* cookieMapPtr);
     static std::string computeSapisidHash(const std::string& sapisid, long long timestamp);
 
     static std::string s_cookieHeader;

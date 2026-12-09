@@ -2,8 +2,11 @@
 
 #include "audio/player.hpp"
 #include "models.hpp"
+#include "net/login_portal.hpp"
+#include "net/worker.hpp"
 #include "ui/renderer.hpp"
 #include <3ds.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -26,10 +29,16 @@ private:
     void setBacklightsOff(bool off);
     static void aptHookCallback(APT_HookType hook, void* param);
 
+    void pollLoginPortal();
+    void pollWorkerResults();
+    void startLoginPortal();
+    void signOutAccount();
+
     void switchTab(PivotTab tab);
     void activateSelectedItem();
     void playTrackFromList(const std::vector<Track>& list, int index);
     void playTrack(Track track);
+    void startPlaybackLocal(const Track& track);
     void nextTrack();
     void prevTrack();
     void triggerSearchKeyboard();
@@ -39,9 +48,8 @@ private:
     void downloadSelectedTrack();
     void downloadSelectedPlaylist();
     void reloadAccount();
-    void loadCoverArtForTrack(const Track& track, bool allowNetwork);
-    void fetchLyricsIfNeeded();
-    void renderImmediateFrame(const std::string& banner);
+    void loadCoverArtLocal(const Track& track);
+    void enqueueLyricsIfNeeded();
     void refreshCacheSizeLabel();
 
     const std::vector<Track>* currentList() const;
@@ -51,6 +59,8 @@ private:
     Renderer m_renderer;
     AudioPlayer m_player;
     CoverArt m_coverArt;
+    NetWorker m_netWorker;
+    LoginPortal m_loginPortal;
 
     aptHookCookie m_aptHookCookie{};
     bool m_initialized = false;
@@ -85,6 +95,7 @@ private:
     Track m_currentTrack;
     std::vector<LyricLine> m_currentLyrics;
     bool m_lyricsFetchedOnline = false;
+    uint32_t m_activeStreamSeq = 0;
 
     std::string m_searchQuery;
     std::string m_statusBanner;

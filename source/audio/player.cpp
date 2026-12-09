@@ -177,7 +177,7 @@ AudioPlayer::~AudioPlayer() {
 bool AudioPlayer::init() {
     LightLock_Lock(&m_apiLock);
     if (m_initialized) {
-        bool ok = m_ndspReady && m_pcmBuf[0] && m_pcmBuf[1];
+        bool ok = m_ndspReady && m_pcmBuf[0] && m_pcmBuf[1] && m_pcmBuf[2];
         LightLock_Unlock(&m_apiLock);
         return ok;
     }
@@ -186,7 +186,7 @@ bool AudioPlayer::init() {
         m_mpg123Ready = true;
     }
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kNumBuffers; ++i) {
         m_pcmBuf[i] = static_cast<int16_t*>(linearAlloc(kBufferBytes));
         if (!m_pcmBuf[i]) {
             for (int j = 0; j < i; ++j) {
@@ -203,7 +203,7 @@ bool AudioPlayer::init() {
     }
 
     if (R_FAILED(ndspInit())) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kNumBuffers; ++i) {
             linearFree(m_pcmBuf[i]);
             m_pcmBuf[i] = nullptr;
         }
@@ -230,7 +230,7 @@ bool AudioPlayer::init() {
 void AudioPlayer::shutdown() {
     LightLock_Lock(&m_apiLock);
     stopLocked();
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kNumBuffers; ++i) {
         if (m_pcmBuf[i]) {
             linearFree(m_pcmBuf[i]);
             m_pcmBuf[i] = nullptr;
@@ -250,7 +250,7 @@ void AudioPlayer::shutdown() {
 
 bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
     LightLock_Lock(&m_apiLock);
-    if (!m_initialized || !m_ndspReady || !m_pcmBuf[0] || !m_pcmBuf[1]) {
+    if (!m_initialized || !m_ndspReady || !m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
         LightLock_Unlock(&m_apiLock);
         return false;
     }
@@ -361,31 +361,51 @@ std::array<float, AudioPlayer::kVisBands> AudioPlayer::getVisualizerLevels() con
 
 void AudioPlayer::updateVisualizer(const int16_t* samples, size_t stereoFrames) {
     if (!samples || stereoFrames == 0) return;
-    std::array<float, kVisBands> bands{};
-    size_t slice = std::max<size_t>(1, stereoFrames / kVisBands);
 
+    // 7-band Goertzel frequency analyzer (60Hz, 170Hz, 400Hz, 1kHz, 2.5kHz, 6kHz, 12kHz)
+    static constexpr float kBandFreqs[kVisBands] = {
+        60.0f, 170.0f, 400.0f, 1000.0f, 2500.0f, 6000.0f, 12000.0f
+    };
+    static constexpr float kBandGain[kVisBands] = {
+        1.15f, 1.35f, 1.55f, 1.85f, 2.25f, 2.75f, 3.20f
+    };
+
+    int sr = std::max(8000, m_sampleRate.load());
+    constexpr size_t kWindow = 128;
+    size_t step = std::max<size_t>(1, stereoFrames / kWindow);
+    size_t count = std::min(kWindow, stereoFrames / step);
+    if (count < 16) return;
+
+    float mono[kWindow];
+    for (size_t i = 0; i < count; ++i) {
+        size_t idx = i * step * 2;
+        float l = static_cast<float>(samples[idx]) * (1.0f / 32768.0f);
+        float r = static_cast<float>(samples[idx + 1]) * (1.0f / 32768.0f);
+        mono[i] = 0.5f * (l + r);
+    }
+
+    float effSr = static_cast<float>(sr) / static_cast<float>(step);
+    std::array<float, kVisBands> bands{};
     for (int b = 0; b < kVisBands; ++b) {
-        size_t start = static_cast<size_t>(b) * slice;
-        size_t end = std::min(stereoFrames, start + slice);
-        if (start >= end) {
-            bands[b] = 0.08f;
-            continue;
+        float freq = std::min(kBandFreqs[b], effSr * 0.45f);
+        float omega = 2.0f * 3.14159265f * freq / effSr;
+        float coeff = 2.0f * std::cos(omega);
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+        for (size_t i = 0; i < count; ++i) {
+            s0 = mono[i] + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
         }
-        double sum = 0.0;
-        size_t count = 0;
-        for (size_t i = start; i < end; i += 4) {
-            float l = static_cast<float>(samples[i * 2]) / 32768.0f;
-            float r = static_cast<float>(samples[i * 2 + 1]) / 32768.0f;
-            sum += std::fabs(l) + std::fabs(r);
-            ++count;
-        }
-        float level = (count > 0) ? (static_cast<float>(sum / (count * 2.0)) * 2.6f) : 0.08f;
+        float power = std::max(0.0f, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+        float mag = std::sqrt(power) / (static_cast<float>(count) * 0.5f);
+        // Gentle log-like compression for lively visual range
+        float level = std::sqrt(std::max(0.0f, mag * kBandGain[b]));
         bands[b] = std::min(1.0f, std::max(0.08f, level));
     }
 
     LightLock_Lock(&m_visLock);
     for (int b = 0; b < kVisBands; ++b) {
-        m_visLevels[b] = m_visLevels[b] * 0.45f + bands[b] * 0.55f;
+        m_visLevels[b] = m_visLevels[b] * 0.40f + bands[b] * 0.60f;
     }
     LightLock_Unlock(&m_visLock);
 }
@@ -395,7 +415,7 @@ void AudioPlayer::threadEntry(void* arg) {
 }
 
 void AudioPlayer::decodeLoop() {
-    if (!m_pcmBuf[0] || !m_pcmBuf[1]) {
+    if (!m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
         m_playing.store(false);
         m_running.store(false);
         return;
@@ -483,7 +503,7 @@ void AudioPlayer::decodeLoop() {
     ndspChnSetPaused(0, m_paused.load());
     LightLock_Unlock(&m_ndspLock);
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kNumBuffers; ++i) {
         __atomic_store_n(&m_waveBuf[i].status, static_cast<u8>(NDSP_WBUF_DONE), __ATOMIC_RELEASE);
     }
 
@@ -585,14 +605,20 @@ void AudioPlayer::decodeLoop() {
             LightLock_Lock(&m_ndspLock);
             ndspChnWaveBufAdd(0, &m_waveBuf[curBuf]);
             LightLock_Unlock(&m_ndspLock);
-            curBuf ^= 1;
+            curBuf = (curBuf + 1) % kNumBuffers;
         }
     }
 
     // Drain remaining DSP buffers using atomic acquire loads
-    while (!m_stopRequested.load() &&
-           (__atomic_load_n(&m_waveBuf[0].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE ||
-            __atomic_load_n(&m_waveBuf[1].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE)) {
+    while (!m_stopRequested.load()) {
+        bool allDone = true;
+        for (int i = 0; i < kNumBuffers; ++i) {
+            if (__atomic_load_n(&m_waveBuf[i].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE) {
+                allDone = false;
+                break;
+            }
+        }
+        if (allDone) break;
         svcSleepThread(10 * 1000 * 1000);
     }
 

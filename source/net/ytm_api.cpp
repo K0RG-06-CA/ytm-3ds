@@ -523,7 +523,8 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
 bool YtmApi::downloadTrack(Track& track,
                            bool savePermanent,
                            std::atomic<bool>* cancelFlag,
-                           std::string* outError) {
+                           std::string* outError,
+                           std::function<void(size_t, size_t)> onProgress) {
     SdLibrary::ensureDirectories();
 
     std::string url = track.streamUrl;
@@ -552,7 +553,7 @@ bool YtmApi::downloadTrack(Track& track,
     std::string destPath = destDir + "/" + filename + ext;
 
     if (!HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
-                                    cancelFlag, nullptr, outError)) {
+                                    cancelFlag, std::move(onProgress), outError)) {
         return false;
     }
 

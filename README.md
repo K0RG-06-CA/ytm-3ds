@@ -29,8 +29,10 @@ Open **FBI** on your 3DS / 2DS, select `Remote Install -> Scan QR Code`, and sca
   - Bottom screen (`320x240`): 6 touch tabs (`Queue`, `Home`, `Library`, `SD Card`, `Search`, `Settings`), scrollable track list, 3DS software keyboard (`swkbd`) search, and transport bar (`Prev`, `Play/Pause`, `Next`, `Pocket Sleep`).
   - Selectable wallpapers in `Settings -> Win Vista Wallpaper`: raytraced Aurora (default) plus two CC BY 4.0 Asadal backdrops (`Water Buds` and `Eco Park`). See [CREDITS.md](CREDITS.md) for asset licenses.
 - Online and offline audio:
+  - Background network worker keeps the UI responsive while searching, loading feeds, buffering, or downloading (`B` cancels active downloads).
   - Streams, caches, and downloads (`X`) YouTube Music WebM/Opus tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
   - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), `.webm` (`libopus`), and `.wav` files directly from your SD card with matching `.lrc` lyrics offline.
+  - 3-buffer NDSP stereo audio output with a 7-band frequency equalizer.
 
 ## Installation on 3DS / 2DS
 
@@ -42,24 +44,30 @@ Open **FBI** on your 3DS / 2DS, select `Remote Install -> Scan QR Code`, and sca
 1. Extract [ytm-3ds-sd.zip](https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds-sd.zip) to the root of your SD card (this creates `sdmc:/3ds/ytm-3ds/ytm-3ds.3dsx` and `ytm-3ds.smdh`), or scan the `.3dsx` QR code above in **FBI**.
 2. Open **Homebrew Launcher** and start **YTM-3DS**.
 
-### Optional: Offline Music & Google Account
-- **Offline music:** Copy `.mp3`, `.opus`, `.ogg`, `.webm`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
-- **Google playlists and Liked Songs:** Sign in to `music.youtube.com` on a PC or phone, export your cookies as Netscape `cookies.txt` (or paste your `Cookie:` header), and save to `sdmc:/3ds/ytm-3ds/cookies.txt`.
+### Sign In to YouTube Music (Wi-Fi Portal)
+1. Open the **Library** tab (or `Config -> Google Auth`) on your 3DS / 2DS and press `A` or tap to start **Wi-Fi Sign-In**.
+2. On a phone or PC on the same Wi-Fi, open the local URL shown on your 3DS / 2DS (for example `http://192.168.1.42:8080`).
+3. Enter the 4-digit PIN from your 3DS / 2DS screen, then upload `cookies.txt` or paste a `Cookie:` header / `Copy as cURL` from `music.youtube.com` and tap **Connect**.
+4. You can also place `cookies.txt` directly at `sdmc:/3ds/ytm-3ds/cookies.txt` and press `X` on the Library tab.
+
+### Offline Music
+Copy `.mp3`, `.opus`, `.ogg`, `.webm`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
 
 ## Controls
 
 | Input | Action |
 | :--- | :--- |
-| **D-Pad / Circle Pad Up & Down** | Navigate list |
-| **ZL / ZR** or **D-Pad Left / Right** | Switch Metro Pivot tabs |
-| **A** or **Touch** | Play track / toggle setting |
-| **X** | Search keyboard (Search tab) / Download track to SD (Home/Queue) / Rescan SD (SD Card tab) |
+| **D-Pad / Circle Pad Up & Down** | Navigate list (hold for fast scroll) |
+| **ZL / ZR** or **D-Pad Left / Right** | Switch tabs |
+| **A** or **Touch** | Play track / toggle setting / start Wi-Fi Sign-In |
+| **B** | Cancel active download or Wi-Fi Sign-In / exit playlist |
+| **X** | Search (Search tab) / Download track or playlist / Rescan SD (SD tab) |
 | **Y** | Toggle Top Screen between Now Playing and Synced Lyrics |
 | **L / R** | Previous / Next track *(also works with lid closed in Pocket Mode)* |
 | **C-Stick Left / Right** | Seek -10s / +10s |
 | **START** | Play / Pause *(also works in Pocket Mode)* |
 | **SELECT** | Toggle manual LCD backlight off |
-| **START + SELECT** | Exit to Homebrew Launcher |
+| **START + SELECT** | Exit to HOME Menu / Homebrew Launcher |
 
 ## Building from Source
 
@@ -69,8 +77,9 @@ Using Docker (`devkitpro/devkitarm`):
 docker run --rm -v "$(pwd)":/work -w /work devkitpro/devkitarm:latest make -j$(nproc)
 ```
 
-Or with a local `devkitPro` / `devkitARM` installation (`3ds-dev`, `citro2d`, `3ds-curl`, `3ds-mbedtls`, `3ds-jansson`, `3ds-opusfile`, `3ds-mpg123`):
+Or with a local `devkitPro` / `devkitARM` installation (`3ds-dev`, `citro2d`, `3ds-curl`, `3ds-mbedtls`, `3ds-jansson`, `3ds-opusfile`, `3ds-mpg123`), plus `bannertool` and `makerom` for `.cia`:
 
 ```bash
 make -j$(nproc)
+make cia
 ```

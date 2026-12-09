@@ -66,8 +66,9 @@ private:
     mutable LightLock m_visLock{};
     std::array<float, kVisBands> m_visLevels{};
 
-    int16_t* m_pcmBuf[2] = {nullptr, nullptr};
-    ndspWaveBuf m_waveBuf[2]{};
+    static constexpr int kNumBuffers = 3;
+    int16_t* m_pcmBuf[kNumBuffers] = {nullptr, nullptr, nullptr};
+    ndspWaveBuf m_waveBuf[kNumBuffers]{};
 };
 
 } // namespace ytm

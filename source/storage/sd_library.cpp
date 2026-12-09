@@ -74,7 +74,6 @@ void probeMp3Metadata(const std::string& path, Track& track) {
     mpg123_handle* mh = mpg123_new(nullptr, nullptr);
     if (!mh) return;
     if (mpg123_open(mh, path.c_str()) == MPG123_OK) {
-        mpg123_scan(mh);
         long rate = 0;
         int channels = 0, enc = 0;
         if (mpg123_getformat(mh, &rate, &channels, &enc) == MPG123_OK && rate > 0) {
@@ -105,15 +104,16 @@ void probeMp3Metadata(const std::string& path, Track& track) {
 }
 
 void probeOpusMetadata(const std::string& path, Track& track) {
-    int err = 0;
-    OggOpusFile* of = op_open_file(path.c_str(), &err);
-    if (!of) {
+    if (WebmOpusDecoder::isWebmFile(path)) {
         double dur = 0.0;
         if (WebmOpusDecoder::probeDurationSec(path, dur)) {
             track.durationSec = dur;
         }
         return;
     }
+    int err = 0;
+    OggOpusFile* of = op_open_file(path.c_str(), &err);
+    if (!of) return;
     ogg_int64_t total = op_pcm_total(of, -1);
     if (total > 0) {
         track.durationSec = static_cast<double>(total) / 48000.0;
@@ -128,6 +128,41 @@ void probeOpusMetadata(const std::string& path, Track& track) {
         if (al && al[0]) track.album = trim(al);
     }
     op_free(of);
+}
+
+void probeWavMetadata(const std::string& path, Track& track) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return;
+    uint8_t hdr[44]{};
+    if (fread(hdr, 1, 12, fp) == 12 && memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WAVE", 4) == 0) {
+        uint32_t byteRate = 0;
+        for (int chunks = 0; chunks < 16; ++chunks) {
+            uint8_t ch[8]{};
+            if (fread(ch, 1, 8, fp) != 8) break;
+            uint32_t csz = static_cast<uint32_t>(ch[4]) |
+                           (static_cast<uint32_t>(ch[5]) << 8) |
+                           (static_cast<uint32_t>(ch[6]) << 16) |
+                           (static_cast<uint32_t>(ch[7]) << 24);
+            if (memcmp(ch, "fmt ", 4) == 0 && csz >= 16) {
+                uint8_t fmt[16]{};
+                if (fread(fmt, 1, 16, fp) == 16) {
+                    byteRate = static_cast<uint32_t>(fmt[8]) |
+                               (static_cast<uint32_t>(fmt[9]) << 8) |
+                               (static_cast<uint32_t>(fmt[10]) << 16) |
+                               (static_cast<uint32_t>(fmt[11]) << 24);
+                }
+                if (csz > 16) fseek(fp, static_cast<long>((csz - 16) + (csz & 1u)), SEEK_CUR);
+            } else if (memcmp(ch, "data", 4) == 0) {
+                if (byteRate > 0 && csz > 0) {
+                    track.durationSec = static_cast<double>(csz) / static_cast<double>(byteRate);
+                }
+                break;
+            } else {
+                if (csz >= 0x7FFFFFFFu || fseek(fp, static_cast<long>(csz + (csz & 1u)), SEEK_CUR) != 0) break;
+            }
+        }
+    }
+    fclose(fp);
 }
 
 void scanDirectory(const std::string& dirPath, std::vector<Track>& out) {
@@ -167,6 +202,8 @@ void scanDirectory(const std::string& dirPath, std::vector<Track>& out) {
             probeMp3Metadata(fullPath, tr);
         } else if (fmt == AudioFormat::Opus) {
             probeOpusMetadata(fullPath, tr);
+        } else if (fmt == AudioFormat::Wav) {
+            probeWavMetadata(fullPath, tr);
         }
 
         out.push_back(std::move(tr));

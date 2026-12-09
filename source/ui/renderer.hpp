@@ -40,6 +40,9 @@ struct RenderState {
     bool busy = false;
 
     bool signedIn = false;
+    bool loginPortalActive = false;
+    std::string loginPortalUrl;
+    std::string loginPortalPin;
     bool wifiConnected = false;
     int batteryPercent = 100;
     bool charging = false;

@@ -1,0 +1,92 @@
+#pragma once
+
+#include "models.hpp"
+#include <3ds.h>
+#include <atomic>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+namespace ytm {
+
+enum class NetJobType {
+    None = 0,
+    SearchSongs,
+    FetchHomeFeed,
+    FetchLibraryPlaylists,
+    FetchPlaylistTracks,
+    StreamTrack,       // Download to SD cache and play
+    DownloadTrack,     // Permanent offline download to SD music folder
+    DownloadPlaylist,  // Bulk permanent download of a playlist
+    FetchCover,        // Background thumbnail download
+    FetchLyrics        // Background LRCLib synced lyrics fetch
+};
+
+struct NetJob {
+    NetJobType type = NetJobType::None;
+    uint32_t seq = 0;
+    std::string query;          // Search query or playlist browseId
+    std::string title;          // Playlist title for UI status
+    Track track;                // Target track for stream/download/cover/lyrics
+};
+
+struct NetResult {
+    NetJobType type = NetJobType::None;
+    uint32_t seq = 0;
+    bool ok = false;
+    bool cancelled = false;
+    std::string error;
+    std::string query;
+    std::string title;
+    std::string coverPath;
+    int savedCount = 0;
+    int totalCount = 0;
+    Track track;
+    std::vector<Track> tracks;
+    std::vector<Playlist> playlists;
+    std::vector<LyricLine> lyrics;
+};
+
+// Dedicated background worker thread for all HTTPS / InnerTube / download operations.
+// Keeps the 3DS UI and audio playback at a smooth 60 FPS with live progress and B-button cancel.
+class NetWorker {
+public:
+    NetWorker();
+    ~NetWorker();
+
+    NetWorker(const NetWorker&) = delete;
+    NetWorker& operator=(const NetWorker&) = delete;
+
+    bool start();
+    void stop();
+
+    uint32_t enqueue(NetJob job);
+    void cancelAll();
+
+    bool isBusy() const { return m_busy.load(); }
+    std::string progressText() const;
+    std::vector<NetResult> takeResults();
+
+private:
+    static void threadEntry(void* arg);
+    void workerLoop();
+    void setProgressText(const std::string& text);
+    void executeJob(const NetJob& job);
+
+    Thread m_thread = nullptr;
+    mutable LightLock m_lock{};
+    LightEvent m_wakeEvent{};
+
+    std::atomic<bool> m_started{false};
+    std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_cancel{false};
+    std::atomic<bool> m_busy{false};
+    std::atomic<uint32_t> m_nextSeq{1};
+
+    std::deque<NetJob> m_jobs;
+    std::vector<NetResult> m_results;
+    std::string m_progressText;
+};
+
+} // namespace ytm
