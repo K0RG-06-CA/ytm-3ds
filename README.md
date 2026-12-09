@@ -2,6 +2,12 @@
 
 A native YouTube Music and offline MP3 player for the Nintendo 3DS and 2DS (including New 3DS / New 2DS XL). It uses a Win Vista UI built with POV-Ray 3.7, Inkscape, and ImageMagick alongside the 3DS system font (Rodin) and hardware button glyphs. A Metro theme toggle is available in Settings.
 
+## Download
+
+- **SD-ready zip (recommended):** [ytm-3ds-sd.zip](https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds-sd.zip) — unzip straight to the root of your SD card.
+- **Direct `.3dsx` (for Homebrew Launcher or FBI Remote Install):** [ytm-3ds.3dsx](https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds.3dsx)
+- **All releases:** [Releases page](https://github.com/K0RG-06-CA/ytm-3ds/releases)
+
 ## Features
 
 - New 3DS / New 2DS XL 804 MHz CPU and L2 cache speedup (`osSetSpeedupEnable(true)`) with 60 FPS `citro2d` rendering.
@@ -13,17 +19,17 @@ A native YouTube Music and offline MP3 player for the Nintendo 3DS and 2DS (incl
   - Top screen (`400x240`): status bar, album art (with a KDE Oxygen disc fallback when no cover is embedded), track metadata, 7-band equalizer, progress bar, and toggleable synced lyrics (`Y`).
   - Bottom screen (`320x240`): 6 touch tabs (`Queue`, `Home`, `Library`, `SD Card`, `Search`, `Settings`), scrollable track list, 3DS software keyboard (`swkbd`) search, and transport bar (`Prev`, `Play/Pause`, `Next`, `Pocket Sleep`).
   - Selectable wallpapers in `Settings -> Win Vista Wallpaper`: raytraced Aurora (default) plus two CC BY 4.0 Asadal backdrops (`Water Buds` and `Eco Park`). See [CREDITS.md](CREDITS.md) for asset licenses.
-- **Online + Offline Audio:**
+- Online and offline audio:
   - Streams and caches YouTube Music tracks via InnerTube HTTPS (`libcurl` + `mbedtls`) and fetches synced lyrics from LRCLib.
-  - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), and `.wav` files directly from your SD card with matching `.lrc` lyrics — 100% offline with Wi-Fi off.
+  - Plays local `.mp3` (`libmpg123`), `.opus`/`.ogg` (`libopusfile`), and `.wav` files directly from your SD card with matching `.lrc` lyrics offline.
 
 ## Installation on 3DS / 2DS
 
-1. Copy `ytm-3ds.3dsx` to `sdmc:/3ds/ytm-3ds/ytm-3ds.3dsx`.
+1. Download [ytm-3ds-sd.zip](https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds-sd.zip) and extract it to the root of your SD card (this creates `sdmc:/3ds/ytm-3ds/ytm-3ds.3dsx` and `ytm-3ds.smdh`).
+   - Alternatively, in **FBI** on your 3DS/2DS, go to `Remote Install -> Manually Enter URL` and enter `https://github.com/K0RG-06-CA/ytm-3ds/releases/latest/download/ytm-3ds.3dsx`.
 2. *(Optional for offline music)* Copy `.mp3`, `.opus`, `.ogg`, or `.wav` files (and optional matching `.lrc` files) into `sdmc:/3ds/ytm-3ds/music/` or `sdmc:/music/`.
-3. *(Optional for Google Playlists & Liked Songs)* Sign in to `music.youtube.com` on your PC or phone, export your cookies as Netscape `cookies.txt` (or paste your `Cookie:` request header) into `sdmc:/3ds/ytm-3ds/cookies.txt`.
-   - Unlocks the **Library** tab (**Liked Songs** + all your playlists), **personalized Home feed**, and **one-button playlist download to SD (`X`)** for offline lid-closed pocket playback.
-4. Launch **YTM-3DS** from the Homebrew Launcher.
+3. *(Optional for Google playlists and Liked Songs)* Sign in to `music.youtube.com` on a PC or phone, export your cookies as Netscape `cookies.txt` (or paste your `Cookie:` header), and save to `sdmc:/3ds/ytm-3ds/cookies.txt`.
+4. Open **Homebrew Launcher** and start **YTM-3DS**.
 
 ## Controls
 
