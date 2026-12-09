@@ -80,7 +80,7 @@ export LIBPATHS := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
 
 export _3DSXFLAGS += --smdh=$(CURDIR)/$(TARGET).smdh --romfs=$(CURDIR)/$(ROMFS)
 
-.PHONY: $(BUILD) clean all
+.PHONY: $(BUILD) clean all cia
 
 all: $(BUILD)
 
@@ -89,9 +89,19 @@ $(BUILD):
 	@[ -d $(ROMFS)/gfx ] || mkdir -p $(ROMFS)/gfx
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
+cia: $(BUILD)
+	@echo banner.bnr
+	@bannertool makebanner -i meta/banner.png -a meta/audio.wav -o $(BUILD)/banner.bnr
+	@echo icon.icn
+	@bannertool makesmdh -s "$(APP_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" -i meta/icon.png -o $(BUILD)/icon.icn
+	@echo $(TARGET).cia
+	@makerom -f cia -DAPP_ENCRYPTED=false -rsf meta/ytm-3ds.rsf -target t -exefslogo \
+		-elf $(TARGET).elf -icon $(BUILD)/icon.icn -banner $(BUILD)/banner.bnr \
+		-o $(TARGET).cia
+
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(ROMFS)/gfx/*.t3x $(TARGET).3dsx $(TARGET).elf $(TARGET).smdh
+	@rm -fr $(BUILD) $(ROMFS)/gfx/*.t3x $(TARGET).3dsx $(TARGET).cia $(TARGET).elf $(TARGET).smdh
 
 else
 

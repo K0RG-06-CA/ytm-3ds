@@ -5,6 +5,8 @@ romfs/gfx/*.t3x
 *.o
 *.d
 *.3dsx
+*.cia
 *.smdh
+ytm-3ds-sd.zip
 assets_src/*.png
 assets_src/svg/*.png

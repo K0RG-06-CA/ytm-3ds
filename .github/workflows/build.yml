@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-3dsx:
     runs-on: ubuntu-latest
     container:
       image: devkitpro/devkitarm:latest
@@ -19,18 +19,61 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build ytm-3ds.3dsx and ytm-3ds.smdh
+      - name: Build ytm-3ds.3dsx, ytm-3ds.elf, and ytm-3ds.smdh
         run: make clean && make -j$(nproc)
+
+      - name: Upload 3DSX & ELF intermediate artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ytm-3ds-elf
+          path: |
+            ytm-3ds.3dsx
+            ytm-3ds.elf
+            ytm-3ds.smdh
+            romfs/gfx/*.t3x
+
+  package-release:
+    needs: build-3dsx
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download 3DSX & ELF artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ytm-3ds-elf
+          path: .
+
+      - name: Install bannertool and makerom
+        run: |
+          mkdir -p /tmp/3ds-tools
+          curl -fsSL "https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz" \
+            -o /tmp/3ds-tools/bannertool.tar.gz
+          tar -xzf /tmp/3ds-tools/bannertool.tar.gz -C /tmp/3ds-tools
+          curl -fsSL "https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip" \
+            -o /tmp/3ds-tools/makerom.zip
+          unzip -o /tmp/3ds-tools/makerom.zip -d /tmp/3ds-tools
+          sudo install -m 755 "$(find /tmp/3ds-tools -type f -name bannertool | head -n1)" /usr/local/bin/bannertool
+          sudo install -m 755 "$(find /tmp/3ds-tools -type f -name makerom | head -n1)" /usr/local/bin/makerom
+
+      - name: Build ytm-3ds.cia
+        run: |
+          mkdir -p build
+          bannertool makebanner -i meta/banner.png -a meta/audio.wav -o build/banner.bnr
+          bannertool makesmdh -s "YTM-3DS" -l "YouTube Music & Pocket MP3 Player (Win Vista)" -p "ytm-3ds" -i meta/icon.png -o build/icon.icn
+          makerom -f cia -DAPP_ENCRYPTED=false -rsf meta/ytm-3ds.rsf -target t -exefslogo \
+            -elf ytm-3ds.elf -icon build/icon.icn -banner build/banner.bnr \
+            -o ytm-3ds.cia
 
       - name: Package SD-ready zip
         run: |
-          mkdir -p dist/3ds/ytm-3ds
-          cp ytm-3ds.3dsx ytm-3ds.smdh dist/3ds/ytm-3ds/
           python3 -c '
           import zipfile
           with zipfile.ZipFile("ytm-3ds-sd.zip", "w", zipfile.ZIP_DEFLATED) as zf:
-              zf.write("dist/3ds/ytm-3ds/ytm-3ds.3dsx", "3ds/ytm-3ds/ytm-3ds.3dsx")
-              zf.write("dist/3ds/ytm-3ds/ytm-3ds.smdh", "3ds/ytm-3ds/ytm-3ds.smdh")
+              zf.write("ytm-3ds.cia", "cias/ytm-3ds.cia")
+              zf.write("ytm-3ds.3dsx", "3ds/ytm-3ds/ytm-3ds.3dsx")
+              zf.write("ytm-3ds.smdh", "3ds/ytm-3ds/ytm-3ds.smdh")
           '
 
       - name: Upload build artifacts
@@ -38,6 +81,7 @@ jobs:
         with:
           name: ytm-3ds-build
           path: |
+            ytm-3ds.cia
             ytm-3ds.3dsx
             ytm-3ds.smdh
             ytm-3ds-sd.zip
@@ -49,5 +93,6 @@ jobs:
           name: YTM-3DS ${{ github.ref_name }}
           files: |
             ytm-3ds-sd.zip
+            ytm-3ds.cia
             ytm-3ds.3dsx
             ytm-3ds.smdh
