@@ -1,0 +1,66 @@
+#pragma once
+
+#include "models.hpp"
+#include <3ds.h>
+#include <array>
+#include <atomic>
+#include <string>
+
+namespace ytm {
+
+class AudioPlayer {
+public:
+    static constexpr int kVisBands = 7;
+
+    AudioPlayer();
+    ~AudioPlayer();
+
+    bool init();
+    void shutdown();
+
+    bool playFile(const std::string& path, AudioFormat format);
+    void stop();
+    void setPaused(bool paused);
+    void togglePause();
+    void seekRelative(double deltaSec);
+
+    bool isPlaying() const { return m_playing.load(); }
+    bool isPaused() const { return m_paused.load(); }
+    bool hasFinished() const { return m_finished.load(); }
+    void clearFinished() { m_finished.store(false); }
+
+    double getPositionSec() const;
+    double getDurationSec() const;
+    std::array<float, kVisBands> getVisualizerLevels() const;
+
+private:
+    static void threadEntry(void* arg);
+    void decodeLoop();
+    void updateVisualizer(const int16_t* samples, size_t stereoFrames);
+
+    bool m_initialized = false;
+    bool m_ndspReady = false;
+    Thread m_thread = nullptr;
+
+    std::atomic<bool> m_running{false};
+    std::atomic<bool> m_stopRequested{false};
+    std::atomic<bool> m_playing{false};
+    std::atomic<bool> m_paused{false};
+    std::atomic<bool> m_finished{false};
+    std::atomic<int> m_seekDeltaSec{0};
+
+    std::atomic<int64_t> m_playedSamples{0};
+    std::atomic<int64_t> m_totalSamples{0};
+    std::atomic<int> m_sampleRate{48000};
+
+    std::string m_currentPath;
+    AudioFormat m_currentFormat = AudioFormat::Unknown;
+
+    mutable LightLock m_visLock{};
+    std::array<float, kVisBands> m_visLevels{};
+
+    int16_t* m_pcmBuf[2] = {nullptr, nullptr};
+    ndspWaveBuf m_waveBuf[2]{};
+};
+
+} // namespace ytm

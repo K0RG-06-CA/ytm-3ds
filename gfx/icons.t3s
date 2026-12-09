@@ -1,0 +1,6 @@
+--atlas -f rgba8888 -z auto
+icons/prev.png
+icons/play.png
+icons/pause.png
+icons/next.png
+icons/sleep.png

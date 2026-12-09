@@ -1,0 +1,78 @@
+#pragma once
+
+#include "audio/player.hpp"
+#include "models.hpp"
+#include <array>
+#include <citro2d.h>
+#include <string>
+#include <vector>
+
+namespace ytm {
+
+struct RenderState {
+    PivotTab activeTab = PivotTab::SdCard;
+    int selectedIndex = 0;
+    int scrollOffset = 0;
+
+    bool showLyrics = false;
+    bool hasTrack = false;
+    Track currentTrack;
+    std::vector<LyricLine> currentLyrics;
+
+    bool playing = false;
+    bool paused = false;
+    double elapsedSec = 0.0;
+    double durationSec = 0.0;
+    std::array<float, AudioPlayer::kVisBands> visLevels{};
+
+    const std::vector<Track>* visibleTracks = nullptr;
+    const std::vector<Playlist>* visiblePlaylists = nullptr;
+    bool inPlaylistDetail = false;
+    std::string openPlaylistTitle;
+
+    std::string searchQuery;
+    std::string statusBanner;
+    bool busy = false;
+
+    bool signedIn = false;
+    bool wifiConnected = false;
+    int batteryPercent = 100;
+    bool charging = false;
+    AppSettings settings;
+};
+
+class Renderer {
+public:
+    Renderer();
+    ~Renderer();
+
+    bool init();
+    void shutdown();
+
+    void render(const RenderState& state);
+
+    static u32 accentColorForIndex(int idx);
+    static const char* accentNameForIndex(int idx);
+
+private:
+    void renderTopScreen(const RenderState& state, u32 accent);
+    void renderBottomScreen(const RenderState& state, u32 accent);
+
+    void drawText(float x, float y, float scale, u32 color, const std::string& text);
+    void drawTextRight(float rightX, float y, float scale, u32 color, const std::string& text);
+    void drawTextCentered(float centerX, float y, float scale, u32 color, const std::string& text);
+    void drawCircleOutline(float cx, float cy, float r, float thickness, u32 color, u32 fillColor);
+    void drawIconCentered(size_t iconIdx, float cx, float cy, float size);
+
+    static std::string truncate(const std::string& s, size_t maxChars);
+    static std::string formatTime(double sec);
+
+    C3D_RenderTarget* m_topTarget = nullptr;
+    C3D_RenderTarget* m_botTarget = nullptr;
+    C2D_Font m_systemFont = nullptr;
+    C2D_TextBuf m_textBuf = nullptr;
+    C2D_SpriteSheet m_iconSheet = nullptr;
+    bool m_initialized = false;
+};
+
+} // namespace ytm

@@ -1,0 +1,90 @@
+#pragma once
+
+#include "audio/player.hpp"
+#include "models.hpp"
+#include "ui/renderer.hpp"
+#include <3ds.h>
+#include <string>
+#include <vector>
+
+namespace ytm {
+
+class App {
+public:
+    App();
+    ~App();
+
+    bool init();
+    void run();
+    void shutdown();
+
+private:
+    void handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lidClosed);
+    void handleTouch(const touchPosition& touch);
+    void updatePocketMode(bool lidClosed);
+    void updateSystemStatus();
+    void setBacklightsOff(bool off);
+
+    void switchTab(PivotTab tab);
+    void activateSelectedItem();
+    void playTrackFromList(const std::vector<Track>& list, int index);
+    void playTrack(Track track);
+    void nextTrack();
+    void prevTrack();
+    void triggerSearchKeyboard();
+    void loadHomeFeed();
+    void loadLibraryPlaylists();
+    void openPlaylist(int index);
+    void downloadSelectedTrack();
+    void downloadSelectedPlaylist();
+    void reloadAccount();
+
+    const std::vector<Track>* currentList() const;
+    int currentListCount() const;
+    void clampSelection();
+
+    Renderer m_renderer;
+    AudioPlayer m_player;
+
+    u32* m_socBuffer = nullptr;
+    bool m_socReady = false;
+    bool m_gspLcdReady = false;
+    bool m_ptmuReady = false;
+    bool m_acReady = false;
+
+    AppSettings m_settings;
+    PivotTab m_activeTab = PivotTab::SdCard;
+    int m_selectedIndex = 0;
+    int m_scrollOffset = 0;
+    bool m_showLyrics = false;
+
+    std::vector<Track> m_sdTracks;
+    std::vector<Track> m_homeTracks;
+    std::vector<Track> m_searchTracks;
+    std::vector<Playlist> m_playlists;
+    std::vector<Track> m_playlistTracks;
+    bool m_inPlaylistDetail = false;
+    std::string m_openPlaylistTitle;
+    std::vector<Track> m_queue;
+    int m_queueIndex = -1;
+
+    bool m_hasTrack = false;
+    Track m_currentTrack;
+    std::vector<LyricLine> m_currentLyrics;
+
+    std::string m_searchQuery;
+    std::string m_statusBanner;
+    int m_statusTimerFrames = 0;
+
+    bool m_wifiConnected = false;
+    int m_batteryPercent = 100;
+    bool m_charging = false;
+    int m_statusPollCounter = 0;
+
+    bool m_manualScreenOff = false;
+    bool m_backlightsOff = false;
+    bool m_sleepDisabled = false;
+    bool m_prevTouchDown = false;
+};
+
+} // namespace ytm
