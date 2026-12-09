@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +18,12 @@
 namespace ytm {
 
 namespace {
+
+constexpr size_t kMaxLrcFileBytes      = 256 * 1024; // 256 KB
+constexpr size_t kMaxSettingsFileBytes = 16 * 1024;  // 16 KB
+constexpr size_t kMaxLrcLines          = 2000;
+constexpr size_t kMaxLrcLineBytes      = 512;
+constexpr size_t kMaxTagsPerLine       = 16;
 
 void mkdirIfNeeded(const char* path) {
     struct stat st {};
@@ -33,8 +41,24 @@ std::string toLower(std::string s) {
 
 std::string stripExtension(const std::string& filename) {
     size_t dot = filename.rfind('.');
-    if (dot == std::string::npos) return filename;
+    size_t slash = filename.rfind('/');
+    if (dot == std::string::npos || (slash != std::string::npos && dot <= slash)) {
+        return filename;
+    }
     return filename.substr(0, dot);
+}
+
+bool isConfinedSdPath(const std::string& path) {
+    if (path.empty() || path.find("..") != std::string::npos || path.find('\\') != std::string::npos) {
+        return false;
+    }
+    auto startsWithDir = [&](const char* dir) {
+        std::string prefix = std::string(dir) + "/";
+        return path.rfind(prefix, 0) == 0;
+    };
+    return startsWithDir(SdLibrary::kMusicDir) ||
+           startsWithDir(SdLibrary::kAltMusicDir) ||
+           startsWithDir(SdLibrary::kCacheDir);
 }
 
 std::string trim(const std::string& s) {
@@ -193,27 +217,43 @@ std::vector<Track> SdLibrary::scanLocalTracks() {
 
 std::vector<LyricLine> SdLibrary::parseLrcText(const std::string& lrcText) {
     std::vector<LyricLine> lines;
+    if (lrcText.empty() || lrcText.size() > kMaxLrcFileBytes) return lines;
+
     std::istringstream iss(lrcText);
     std::string raw;
     while (std::getline(iss, raw)) {
+        if (lines.size() >= kMaxLrcLines) break;
         if (!raw.empty() && raw.back() == '\r') raw.pop_back();
         if (raw.empty()) continue;
+        if (raw.size() > kMaxLrcLineBytes) raw.resize(kMaxLrcLineBytes);
 
         // Parse one or more [mm:ss.xx] timestamps at start of line
         std::vector<double> times;
         size_t pos = 0;
-        while (pos < raw.size() && raw[pos] == '[') {
+        while (pos < raw.size() && raw[pos] == '[' && times.size() < kMaxTagsPerLine) {
             size_t close = raw.find(']', pos);
             if (close == std::string::npos) break;
             std::string tag = raw.substr(pos + 1, close - pos - 1);
             size_t colon = tag.find(':');
             if (colon != std::string::npos) {
-                char* endMin = nullptr;
-                char* endSec = nullptr;
-                long mins = std::strtol(tag.substr(0, colon).c_str(), &endMin, 10);
-                double secs = std::strtod(tag.substr(colon + 1).c_str(), &endSec);
-                if (endMin && *endMin == '\0' && endSec && *endSec == '\0') {
-                    times.push_back(static_cast<double>(mins) * 60.0 + secs);
+                std::string minStr = tag.substr(0, colon);
+                std::string secStr = tag.substr(colon + 1);
+                if (!minStr.empty() && !secStr.empty()) {
+                    char* endMin = nullptr;
+                    char* endSec = nullptr;
+                    errno = 0;
+                    long mins = std::strtol(minStr.c_str(), &endMin, 10);
+                    bool minOk = (errno == 0 && endMin && *endMin == '\0' && mins >= 0 && mins <= 9999);
+                    errno = 0;
+                    double secs = std::strtod(secStr.c_str(), &endSec);
+                    bool secOk = (errno == 0 && endSec && *endSec == '\0' &&
+                                  std::isfinite(secs) && secs >= 0.0 && secs < 60000.0);
+                    if (minOk && secOk) {
+                        double total = static_cast<double>(mins) * 60.0 + secs;
+                        if (std::isfinite(total)) {
+                            times.push_back(total);
+                        }
+                    }
                 }
             }
             pos = close + 1;
@@ -221,6 +261,7 @@ std::vector<LyricLine> SdLibrary::parseLrcText(const std::string& lrcText) {
         std::string text = trim(raw.substr(pos));
         if (!times.empty() && !text.empty()) {
             for (double t : times) {
+                if (lines.size() >= kMaxLrcLines) break;
                 lines.push_back({t, text});
             }
         }
@@ -233,18 +274,27 @@ std::vector<LyricLine> SdLibrary::parseLrcText(const std::string& lrcText) {
 
 std::vector<LyricLine> SdLibrary::loadLyricsForTrack(const Track& track) {
     std::vector<std::string> candidates;
-    if (!track.localPath.empty()) {
+    if (!track.localPath.empty() && isConfinedSdPath(track.localPath)) {
         candidates.push_back(stripExtension(track.localPath) + ".lrc");
     }
     if (!track.id.empty()) {
         candidates.push_back(std::string(kCacheDir) + "/" + sanitizeFilename(track.id) + ".lrc");
     }
     for (const auto& p : candidates) {
-        std::ifstream ifs(p);
-        if (ifs.good()) {
-            std::ostringstream oss;
-            oss << ifs.rdbuf();
-            auto parsed = parseLrcText(oss.str());
+        if (!isConfinedSdPath(p)) continue;
+        struct stat st {};
+        if (stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+            st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxLrcFileBytes) {
+            continue;
+        }
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs.good()) continue;
+        std::string buf(static_cast<size_t>(st.st_size), '\0');
+        ifs.read(&buf[0], static_cast<std::streamsize>(buf.size()));
+        auto got = ifs.gcount();
+        if (got > 0) {
+            buf.resize(static_cast<size_t>(got));
+            auto parsed = parseLrcText(buf);
             if (!parsed.empty()) return parsed;
         }
     }
@@ -252,18 +302,27 @@ std::vector<LyricLine> SdLibrary::loadLyricsForTrack(const Track& track) {
 }
 
 bool SdLibrary::saveLyricsForTrack(const Track& track, const std::string& lrcText) {
-    if (lrcText.empty()) return false;
+    if (lrcText.empty() || lrcText.size() > kMaxLrcFileBytes) return false;
     ensureDirectories();
-    std::string dest = !track.localPath.empty()
+    std::string dest = (!track.localPath.empty() && isConfinedSdPath(track.localPath))
         ? (stripExtension(track.localPath) + ".lrc")
         : (std::string(kCacheDir) + "/" + sanitizeFilename(track.id) + ".lrc");
-    std::ofstream ofs(dest, std::ios::trunc);
+    if (!isConfinedSdPath(dest)) return false;
+
+    std::ofstream ofs(dest, std::ios::binary | std::ios::trunc);
     if (!ofs.good()) return false;
-    ofs << lrcText;
-    return true;
+    ofs.write(lrcText.data(), static_cast<std::streamsize>(lrcText.size()));
+    ofs.flush();
+    return ofs.good();
 }
 
 void SdLibrary::loadSettings(AppSettings& settings) {
+    struct stat st {};
+    if (stat(kSettingsPath, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || static_cast<size_t>(st.st_size) > kMaxSettingsFileBytes) {
+        return;
+    }
+
     json_error_t err {};
     json_t* root = json_load_file(kSettingsPath, 0, &err);
     if (!root || !json_is_object(root)) {
@@ -279,10 +338,15 @@ void SdLibrary::loadSettings(AppSettings& settings) {
         settings.offlineOnly = json_boolean_value(v);
     if ((v = json_object_get(root, "shuffle")) && json_is_boolean(v))
         settings.shuffle = json_boolean_value(v);
-    if ((v = json_object_get(root, "repeat")) && json_is_integer(v))
-        settings.repeat = static_cast<RepeatMode>(json_integer_value(v) % 3);
-    if ((v = json_object_get(root, "accentIndex")) && json_is_integer(v))
-        settings.accentIndex = static_cast<int>(json_integer_value(v)) % 6;
+    if ((v = json_object_get(root, "repeat")) && json_is_integer(v)) {
+        json_int_t raw = json_integer_value(v);
+        int norm = static_cast<int>(((raw % 3) + 3) % 3);
+        settings.repeat = static_cast<RepeatMode>(norm);
+    }
+    if ((v = json_object_get(root, "accentIndex")) && json_is_integer(v)) {
+        json_int_t raw = json_integer_value(v);
+        settings.accentIndex = static_cast<int>(((raw % 6) + 6) % 6);
+    }
 
     json_decref(root);
 }
@@ -290,18 +354,27 @@ void SdLibrary::loadSettings(AppSettings& settings) {
 void SdLibrary::saveSettings(const AppSettings& settings) {
     ensureDirectories();
     json_t* root = json_object();
+    if (!root) return;
+
     json_object_set_new(root, "pocketModeEnabled", json_boolean(settings.pocketModeEnabled));
     json_object_set_new(root, "pocketShoulderSkip", json_boolean(settings.pocketShoulderSkip));
     json_object_set_new(root, "offlineOnly", json_boolean(settings.offlineOnly));
     json_object_set_new(root, "shuffle", json_boolean(settings.shuffle));
     json_object_set_new(root, "repeat", json_integer(static_cast<int>(settings.repeat)));
     json_object_set_new(root, "accentIndex", json_integer(settings.accentIndex));
-    json_dump_file(root, kSettingsPath, JSON_INDENT(2));
+
+    std::string tmpPath = std::string(kSettingsPath) + ".tmp";
+    if (json_dump_file(root, tmpPath.c_str(), JSON_INDENT(2)) == 0) {
+        remove(kSettingsPath);
+        rename(tmpPath.c_str(), kSettingsPath);
+    } else {
+        remove(tmpPath.c_str());
+    }
     json_decref(root);
 }
 
-size_t SdLibrary::getCacheSizeBytes() {
-    size_t total = 0;
+uint64_t SdLibrary::getCacheSizeBytes() {
+    uint64_t total = 0;
     DIR* dir = opendir(kCacheDir);
     if (!dir) return 0;
     struct dirent* ent = nullptr;
@@ -309,8 +382,8 @@ size_t SdLibrary::getCacheSizeBytes() {
         if (ent->d_name[0] == '.') continue;
         std::string full = std::string(kCacheDir) + "/" + ent->d_name;
         struct stat st {};
-        if (stat(full.c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) {
-            total += static_cast<size_t>(st.st_size);
+        if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+            total += static_cast<uint64_t>(st.st_size);
         }
     }
     closedir(dir);

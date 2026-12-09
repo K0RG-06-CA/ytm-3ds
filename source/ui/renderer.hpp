@@ -49,6 +49,9 @@ public:
     Renderer();
     ~Renderer();
 
+    Renderer(const Renderer&) = delete;
+    Renderer& operator=(const Renderer&) = delete;
+
     bool init();
     void shutdown();
 

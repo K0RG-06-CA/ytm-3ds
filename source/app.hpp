@@ -24,6 +24,7 @@ private:
     void updatePocketMode(bool lidClosed);
     void updateSystemStatus();
     void setBacklightsOff(bool off);
+    static void aptHookCallback(APT_HookType hook, void* param);
 
     void switchTab(PivotTab tab);
     void activateSelectedItem();
@@ -48,6 +49,13 @@ private:
     Renderer m_renderer;
     AudioPlayer m_player;
     CoverArt m_coverArt;
+
+    aptHookCookie m_aptHookCookie{};
+    bool m_initialized = false;
+    bool m_gfxReady = false;
+    bool m_romfsReady = false;
+    bool m_aptHookRegistered = false;
+    bool m_rendererReady = false;
 
     u32* m_socBuffer = nullptr;
     bool m_socReady = false;

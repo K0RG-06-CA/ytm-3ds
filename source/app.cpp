@@ -23,15 +23,22 @@ App::~App() {
 }
 
 bool App::init() {
+    if (m_initialized) return true;
+
     // Enable New 3DS / New 2DS XL 804 MHz CPU + L2 cache speedup
     osSetSpeedupEnable(true);
+    srand(static_cast<unsigned>(osGetTime()));
 
     gfxInitDefault();
-    romfsInit();
+    m_gfxReady = true;
 
+    m_romfsReady  = R_SUCCEEDED(romfsInit());
     m_gspLcdReady = R_SUCCEEDED(gspLcdInit());
     m_ptmuReady   = R_SUCCEEDED(ptmuInit());
     m_acReady     = R_SUCCEEDED(acInit());
+
+    aptHook(&m_aptHookCookie, App::aptHookCallback, this);
+    m_aptHookRegistered = true;
 
     m_socBuffer = static_cast<u32*>(memalign(0x1000, kSocBufSize));
     if (m_socBuffer && R_SUCCEEDED(socInit(m_socBuffer, kSocBufSize))) {
@@ -43,7 +50,12 @@ bool App::init() {
     SdLibrary::loadSettings(m_settings);
     bool signedIn = YtmAuth::loadFromSd();
 
-    m_renderer.init();
+    m_rendererReady = m_renderer.init();
+    if (!m_rendererReady) {
+        m_initialized = true;
+        shutdown();
+        return false;
+    }
     m_player.init();
 
     // Scan local SD card music library immediately for instant offline playback
@@ -64,20 +76,32 @@ bool App::init() {
 
     updateSystemStatus();
     refreshCacheSizeLabel();
+    m_initialized = true;
     return true;
 }
 
 void App::shutdown() {
+    if (!m_initialized && !m_gfxReady) return;
+    m_initialized = false;
+
     setBacklightsOff(false);
     if (m_sleepDisabled) {
         aptSetSleepAllowed(true);
         m_sleepDisabled = false;
     }
 
+    if (m_aptHookRegistered) {
+        aptUnhook(&m_aptHookCookie);
+        m_aptHookRegistered = false;
+    }
+
     SdLibrary::saveSettings(m_settings);
     m_player.shutdown();
     m_coverArt.clear();
-    m_renderer.shutdown();
+    if (m_rendererReady) {
+        m_renderer.shutdown();
+        m_rendererReady = false;
+    }
     HttpClient::shutdown();
     YtmAuth::clear();
 
@@ -89,35 +113,59 @@ void App::shutdown() {
         free(m_socBuffer);
         m_socBuffer = nullptr;
     }
-    if (m_acReady) { acExit(); m_acReady = false; }
-    if (m_ptmuReady) { ptmuExit(); m_ptmuReady = false; }
+    if (m_acReady)     { acExit();     m_acReady = false; }
+    if (m_ptmuReady)   { ptmuExit();   m_ptmuReady = false; }
     if (m_gspLcdReady) { gspLcdExit(); m_gspLcdReady = false; }
+    if (m_romfsReady)  { romfsExit();  m_romfsReady = false; }
+    if (m_gfxReady)    { gfxExit();    m_gfxReady = false; }
+}
 
-    romfsExit();
-    gfxExit();
+void App::aptHookCallback(APT_HookType hook, void* param) {
+    auto* self = static_cast<App*>(param);
+    if (!self) return;
+    if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) {
+        // Unconditionally restore LCD backlights & sleep so HOME menu is never black
+        if (self->m_gspLcdReady && self->m_backlightsOff) {
+            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+            self->m_backlightsOff = false;
+        }
+        self->m_manualScreenOff = false;
+        if (self->m_sleepDisabled) {
+            aptSetSleepAllowed(true);
+            self->m_sleepDisabled = false;
+        }
+    } else if (hook == APTHOOK_ONRESTORE) {
+        if (self->m_gspLcdReady) {
+            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+            self->m_backlightsOff = false;
+        }
+    }
 }
 
 void App::setBacklightsOff(bool off) {
-    if (m_backlightsOff == off) return;
-    m_backlightsOff = off;
-    if (!m_gspLcdReady) return;
-    if (off) {
-        GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
-    } else {
-        GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+    if (m_backlightsOff == off || !m_gspLcdReady) return;
+    Result res = off ? GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH)
+                     : GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+    if (R_SUCCEEDED(res)) {
+        m_backlightsOff = off;
     }
 }
 
 void App::updatePocketMode(bool lidClosed) {
     bool audioActive = m_player.isPlaying();
-    bool keepAwake = (m_settings.pocketModeEnabled && audioActive) || m_manualScreenOff;
+    // Auto-clear manual screen-off if playback has stopped so we never leak sleep-lock
+    if (!audioActive && m_manualScreenOff) {
+        m_manualScreenOff = false;
+    }
 
+    bool keepAwake = m_settings.pocketModeEnabled && audioActive;
     if (keepAwake != m_sleepDisabled) {
         aptSetSleepAllowed(!keepAwake);
         m_sleepDisabled = keepAwake;
     }
 
-    bool shouldCutLcd = (lidClosed && m_settings.pocketModeEnabled) || m_manualScreenOff;
+    // Only manually cut backlights when staying awake (lid closed while playing, or manual screen-off while playing)
+    bool shouldCutLcd = (lidClosed && keepAwake) || (m_manualScreenOff && audioActive);
     setBacklightsOff(shouldCutLcd);
 }
 
@@ -496,20 +544,22 @@ void App::playTrack(Track track) {
         m_statusBanner = "Buffering from YouTube Music...";
         m_statusTimerFrames = 300;
 
-        // Render one frame so user sees the buffering banner immediately
-        RenderState rs{};
-        rs.activeTab = m_activeTab;
-        rs.selectedIndex = m_selectedIndex;
-        rs.scrollOffset = m_scrollOffset;
-        rs.hasTrack = true;
-        rs.currentTrack = &m_currentTrack;
-        rs.coverArt = &m_coverArt;
-        rs.visibleTracks = currentList();
-        rs.statusBanner = m_statusBanner;
-        rs.wifiConnected = m_wifiConnected;
-        rs.batteryPercent = m_batteryPercent;
-        rs.settings = m_settings;
-        m_renderer.render(rs);
+        // Render one frame so user sees the buffering banner immediately (unless screens are off)
+        if (!m_backlightsOff) {
+            RenderState rs{};
+            rs.activeTab = m_activeTab;
+            rs.selectedIndex = m_selectedIndex;
+            rs.scrollOffset = m_scrollOffset;
+            rs.hasTrack = true;
+            rs.currentTrack = &m_currentTrack;
+            rs.coverArt = &m_coverArt;
+            rs.visibleTracks = currentList();
+            rs.statusBanner = m_statusBanner;
+            rs.wifiConnected = m_wifiConnected;
+            rs.batteryPercent = m_batteryPercent;
+            rs.settings = m_settings;
+            m_renderer.render(rs);
+        }
 
         std::string err;
         if (!YtmApi::downloadTrack(track, false, nullptr, &err)) {
@@ -625,6 +675,8 @@ void App::loadHomeFeed() {
     }
     std::string err;
     m_homeTracks = YtmApi::fetchHomeFeed(&err);
+    m_selectedIndex = 0;
+    m_scrollOffset = 0;
     if (!err.empty()) {
         m_statusBanner = "Home feed error: " + err;
     } else {
@@ -728,6 +780,7 @@ void App::downloadSelectedPlaylist() {
 
     int saved = 0;
     for (size_t i = 0; i < tracks.size(); ++i) {
+        if (!aptMainLoop()) break;
         hidScanInput();
         if (hidKeysHeld() & KEY_B) {
             m_statusBanner = "Cancelled after " + std::to_string(saved) + " tracks";
@@ -736,20 +789,22 @@ void App::downloadSelectedPlaylist() {
         m_statusBanner = "DL " + std::to_string(i + 1) + "/" + std::to_string(tracks.size()) +
                          ": " + tracks[i].title + " (hold B to cancel)";
 
-        RenderState rs{};
-        rs.activeTab = m_activeTab;
-        rs.selectedIndex = m_selectedIndex;
-        rs.scrollOffset = m_scrollOffset;
-        rs.hasTrack = m_hasTrack;
-        rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
-        rs.coverArt = &m_coverArt;
-        rs.visiblePlaylists = &m_playlists;
-        rs.statusBanner = m_statusBanner;
-        rs.signedIn = true;
-        rs.wifiConnected = m_wifiConnected;
-        rs.batteryPercent = m_batteryPercent;
-        rs.settings = m_settings;
-        m_renderer.render(rs);
+        if (!m_backlightsOff) {
+            RenderState rs{};
+            rs.activeTab = m_activeTab;
+            rs.selectedIndex = m_selectedIndex;
+            rs.scrollOffset = m_scrollOffset;
+            rs.hasTrack = m_hasTrack;
+            rs.currentTrack = m_hasTrack ? &m_currentTrack : nullptr;
+            rs.coverArt = &m_coverArt;
+            rs.visiblePlaylists = &m_playlists;
+            rs.statusBanner = m_statusBanner;
+            rs.signedIn = true;
+            rs.wifiConnected = m_wifiConnected;
+            rs.batteryPercent = m_batteryPercent;
+            rs.settings = m_settings;
+            m_renderer.render(rs);
+        }
 
         std::string dlErr;
         if (YtmApi::downloadTrack(tracks[i], true, nullptr, &dlErr)) {
@@ -807,12 +862,12 @@ void App::loadCoverArtForTrack(const Track& track) {
 }
 
 void App::refreshCacheSizeLabel() {
-    size_t bytes = SdLibrary::getCacheSizeBytes();
+    uint64_t bytes = SdLibrary::getCacheSizeBytes();
     char buf[24];
-    if (bytes >= 1024 * 1024) {
+    if (bytes >= 1024ULL * 1024ULL) {
         snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
-    } else if (bytes >= 1024) {
-        snprintf(buf, sizeof(buf), "%u KB", static_cast<unsigned>(bytes / 1024));
+    } else if (bytes >= 1024ULL) {
+        snprintf(buf, sizeof(buf), "%u KB", static_cast<unsigned>(bytes / 1024ULL));
     } else {
         snprintf(buf, sizeof(buf), "0 KB");
     }
@@ -848,6 +903,8 @@ void App::clampSelection() {
     }
     if (m_selectedIndex >= count) m_selectedIndex = count - 1;
     if (m_selectedIndex < 0) m_selectedIndex = 0;
+    if (m_scrollOffset >= count) m_scrollOffset = count - 1;
+    if (m_scrollOffset < 0) m_scrollOffset = 0;
 }
 
 } // namespace ytm

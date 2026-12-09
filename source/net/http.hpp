@@ -17,6 +17,9 @@ struct HttpResponse {
 
 class HttpClient {
 public:
+    static constexpr size_t kDefaultMaxDownloadBytes = 64 * 1024 * 1024; // 64 MB audio cap
+    static constexpr size_t kMaxThumbnailBytes       = 2 * 1024 * 1024;  // 2 MB thumbnail cap
+
     static bool init();
     static void shutdown();
 
@@ -31,6 +34,7 @@ public:
 
     static bool downloadToFile(const std::string& url,
                                const std::string& destPath,
+                               size_t maxBytes = kDefaultMaxDownloadBytes,
                                std::atomic<bool>* cancelFlag = nullptr,
                                std::function<void(size_t, size_t)> onProgress = nullptr,
                                std::string* outError = nullptr);

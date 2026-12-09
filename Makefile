@@ -29,7 +29,8 @@ APP_AUTHOR      := ytm-3ds
 #---------------------------------------------------------------------------------
 ARCH            := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
-CFLAGS          := -Wall -O2 -DNDEBUG -mword-relocations \
+CFLAGS          := -Wall -Wextra -Wformat=2 -Wformat-security -Werror=format-security \
+                   -O2 -DNDEBUG -D_GLIBCXX_ASSERTIONS -mword-relocations \
                    -ffunction-sections -fdata-sections \
                    $(ARCH)
 

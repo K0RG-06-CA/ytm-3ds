@@ -3,6 +3,7 @@
 #include "icons.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 
@@ -84,16 +85,27 @@ Renderer::~Renderer() {
 bool Renderer::init() {
     if (m_initialized) return true;
 
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE)) return false;
+    if (!C2D_Init(C2D_DEFAULT_MAX_OBJECTS)) {
+        C3D_Fini();
+        return false;
+    }
     C2D_Prepare();
 
     m_topTarget = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     m_botTarget = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
+    m_textBuf = C2D_TextBufNew(4096);
+    if (!m_topTarget || !m_botTarget || !m_textBuf) {
+        if (m_textBuf) { C2D_TextBufDelete(m_textBuf); m_textBuf = nullptr; }
+        m_topTarget = nullptr;
+        m_botTarget = nullptr;
+        C2D_Fini();
+        C3D_Fini();
+        return false;
+    }
 
     // Load the authentic Nintendo 3DS System Font (Rodin / CBFNT)
     m_systemFont = C2D_FontLoadSystem(CFG_REGION_USA);
-    m_textBuf = C2D_TextBufNew(4096);
     m_iconSheet = C2D_SpriteSheetLoad("romfs:/gfx/icons.t3x");
 
     m_initialized = true;
@@ -114,13 +126,15 @@ void Renderer::shutdown() {
         C2D_FontFree(m_systemFont);
         m_systemFont = nullptr;
     }
+    m_topTarget = nullptr;
+    m_botTarget = nullptr;
     C2D_Fini();
     C3D_Fini();
     m_initialized = false;
 }
 
 void Renderer::drawText(float x, float y, float scale, u32 color, const std::string& text) {
-    if (text.empty()) return;
+    if (text.empty() || !m_textBuf) return;
     C2D_Text t;
     if (m_systemFont) {
         C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str());
@@ -132,7 +146,7 @@ void Renderer::drawText(float x, float y, float scale, u32 color, const std::str
 }
 
 void Renderer::drawTextRight(float rightX, float y, float scale, u32 color, const std::string& text) {
-    if (text.empty()) return;
+    if (text.empty() || !m_textBuf) return;
     C2D_Text t;
     if (m_systemFont) {
         C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str());
@@ -146,7 +160,7 @@ void Renderer::drawTextRight(float rightX, float y, float scale, u32 color, cons
 }
 
 void Renderer::drawTextCentered(float centerX, float y, float scale, u32 color, const std::string& text) {
-    if (text.empty()) return;
+    if (text.empty() || !m_textBuf) return;
     C2D_Text t;
     if (m_systemFont) {
         C2D_TextFontParse(&t, m_systemFont, m_textBuf, text.c_str());
@@ -167,22 +181,39 @@ void Renderer::drawCircleOutline(float cx, float cy, float r, float thickness, u
 }
 
 void Renderer::drawIconCentered(size_t iconIdx, float cx, float cy, float size) {
-    if (!m_iconSheet) return;
+    if (!m_iconSheet || iconIdx >= C2D_SpriteSheetCount(m_iconSheet)) return;
     C2D_Image img = C2D_SpriteSheetGetImage(m_iconSheet, iconIdx);
-    if (!img.subtex || img.subtex->width == 0 || img.subtex->height == 0) return;
+    if (!img.tex || !img.subtex || img.subtex->width == 0 || img.subtex->height == 0) return;
     float sx = size / static_cast<float>(img.subtex->width);
     float sy = size / static_cast<float>(img.subtex->height);
     C2D_DrawImageAt(img, cx - size * 0.5f, cy - size * 0.5f, 0.55f, nullptr, sx, sy);
 }
 
 std::string Renderer::truncate(const std::string& s, size_t maxChars) {
-    if (s.size() <= maxChars) return s;
-    if (maxChars <= 3) return s.substr(0, maxChars);
-    return s.substr(0, maxChars - 2) + "..";
+    // UTF-8 codepoint-aware truncation (never splits multi-byte sequences mid-character)
+    size_t codepoints = 0;
+    size_t cutByte = s.size();
+    size_t target = (maxChars > 2) ? (maxChars - 2) : maxChars;
+    bool cutRecorded = false;
+
+    for (size_t i = 0; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) {
+            if (codepoints == target && !cutRecorded) {
+                cutByte = i;
+                cutRecorded = true;
+            }
+            ++codepoints;
+            if (codepoints > maxChars) {
+                return (maxChars > 2) ? (s.substr(0, cutByte) + "..") : s.substr(0, cutByte);
+            }
+        }
+    }
+    return s;
 }
 
 std::string Renderer::formatTime(double sec) {
-    if (sec < 0.0) sec = 0.0;
+    if (!std::isfinite(sec) || sec < 0.0) sec = 0.0;
+    if (sec > 359999.0) sec = 359999.0; // Cap at 5999:59
     int total = static_cast<int>(sec);
     int m = total / 60;
     int s = total % 60;
@@ -217,16 +248,19 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
     drawText(14.0f, 6.0f, FONT_CAPTION, accent, "YTM-3DS");
 
     time_t now = time(nullptr);
-    struct tm* lt = localtime(&now);
+    struct tm ltBuf{};
     char clockBuf[16] = "00:00";
-    if (lt) snprintf(clockBuf, sizeof(clockBuf), "%02d:%02d", lt->tm_hour, lt->tm_min);
+    if (localtime_r(&now, &ltBuf)) {
+        snprintf(clockBuf, sizeof(clockBuf), "%02d:%02d", ltBuf.tm_hour, ltBuf.tm_min);
+    }
 
+    int batPct = std::min(100, std::max(0, state.batteryPercent));
     char statusRight[80];
     snprintf(statusRight, sizeof(statusRight), "%s%s  %s  %d%%%s  %s",
              state.signedIn ? "ACCT  " : "",
              state.settings.pocketModeEnabled ? "POCKET" : "",
              state.settings.offlineOnly ? "SD-ONLY" : (state.wifiConnected ? "WI-FI" : "NO NET"),
-             state.batteryPercent,
+             batPct,
              state.charging ? "+" : "",
              clockBuf);
     drawTextRight(TOP_WIDTH - 14.0f, 6.0f, FONT_CAPTION, COLOR_TEXT_MUTED, statusRight);
@@ -286,13 +320,18 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
         float tileX = 14.0f;
         float tileY = 46.0f;
         float tileS = 104.0f;
+        bool drewArt = false;
         if (state.coverArt && state.coverArt->isLoaded()) {
             C2D_Image img = state.coverArt->image();
-            float sx = tileS / static_cast<float>(img.subtex->width);
-            float sy = tileS / static_cast<float>(img.subtex->height);
-            C2D_DrawImageAt(img, tileX, tileY, 0.35f, nullptr, sx, sy);
-            C2D_DrawRectSolid(tileX, tileY + tileS - 3.0f, 0.4f, tileS, 3.0f, accent);
-        } else {
+            if (img.tex && img.subtex && img.subtex->width > 0 && img.subtex->height > 0) {
+                float sx = tileS / static_cast<float>(img.subtex->width);
+                float sy = tileS / static_cast<float>(img.subtex->height);
+                C2D_DrawImageAt(img, tileX, tileY, 0.35f, nullptr, sx, sy);
+                C2D_DrawRectSolid(tileX, tileY + tileS - 3.0f, 0.4f, tileS, 3.0f, accent);
+                drewArt = true;
+            }
+        }
+        if (!drewArt) {
             u32 tileBg = hashTileColor(tr.title + tr.artist);
             C2D_DrawRectSolid(tileX, tileY, 0.3f, tileS, tileS, tileBg);
             C2D_DrawRectSolid(tileX, tileY + tileS - 6.0f, 0.35f, tileS, 6.0f, accent);
@@ -315,7 +354,8 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
         float visX = metaX;
         float visBaseY = 148.0f;
         for (int b = 0; b < AudioPlayer::kVisBands; ++b) {
-            float lvl = (state.playing && !state.paused) ? state.visLevels[b] : 0.12f;
+            float rawLvl = (state.playing && !state.paused) ? state.visLevels[b] : 0.12f;
+            float lvl = std::isfinite(rawLvl) ? std::min(1.0f, std::max(0.0f, rawLvl)) : 0.12f;
             float h = std::max(3.0f, lvl * 20.0f);
             C2D_DrawRectSolid(visX + b * 7.0f, visBaseY - h, 0.35f, 4.0f, h, accent);
         }
@@ -332,8 +372,11 @@ void Renderer::renderTopScreen(const RenderState& state, u32 accent) {
 
     // 4. Bottom Metro Progress Bar & Nintendo Glyph Hints
     double trackDur = state.currentTrack ? state.currentTrack->durationSec : 0.0;
-    double dur = (state.durationSec > 0.0) ? state.durationSec : trackDur;
-    float pct = (dur > 0.0) ? static_cast<float>(std::min(1.0, state.elapsedSec / dur)) : 0.0f;
+    double dur = (std::isfinite(state.durationSec) && state.durationSec > 0.0) ? state.durationSec : trackDur;
+    float pct = 0.0f;
+    if (std::isfinite(dur) && dur > 0.0 && std::isfinite(state.elapsedSec)) {
+        pct = static_cast<float>(std::min(1.0, std::max(0.0, state.elapsedSec / dur)));
+    }
 
     float barX = 14.0f;
     float barY = 204.0f;
@@ -358,7 +401,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
     int activeIdx = static_cast<int>(state.activeTab);
     float cursorX = 10.0f;
     for (int offset = 0; offset < 5; ++offset) {
-        int idx = (activeIdx + offset) % 6;
+        int idx = ((activeIdx + offset) % 6 + 6) % 6;
         bool isActive = (offset == 0);
         float scale = isActive ? 0.58f : 0.48f;
         drawText(cursorX, isActive ? 5.0f : 8.0f, scale,
@@ -373,6 +416,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
 
     // 2. Content Body (y: 34 .. 195)
     float bodyY = BOT_PIVOT_H + 4.0f;
+    int safeScroll = std::max(0, state.scrollOffset);
 
     if (state.activeTab == PivotTab::Settings) {
         struct SettingRow {
@@ -390,13 +434,13 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             {"Shuffle Queue", state.settings.shuffle ? "ON" : "OFF", state.settings.shuffle},
             {"Repeat Mode", repeatStr, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true},
-            {"Clear SD Stream/Art Cache", state.cacheSizeLabel.empty() ? "CLEAR" : state.cacheSizeLabel, false}
+            {"Clear SD Stream/Art Cache", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 10), false}
         };
 
         int maxVis = 4;
         for (int i = 0; i < maxVis; ++i) {
-            int idx = state.scrollOffset + i;
-            if (idx >= 8) break;
+            int idx = safeScroll + i;
+            if (idx < 0 || idx >= 8) break;
             float ry = bodyY + i * ROW_HEIGHT;
             bool sel = (idx == state.selectedIndex);
             if (sel) {
@@ -429,8 +473,8 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
                          std::string("Press ") + GLYPH_A + " to load your playlists");
             } else {
                 for (int i = 0; i < VISIBLE_ROWS; ++i) {
-                    int idx = state.scrollOffset + i;
-                    if (idx >= static_cast<int>(playlists->size())) break;
+                    int idx = safeScroll + i;
+                    if (idx < 0 || idx >= static_cast<int>(playlists->size())) break;
                     const Playlist& pl = (*playlists)[idx];
                     float ry = bodyY + i * ROW_HEIGHT;
                     bool sel = (idx == state.selectedIndex);
@@ -490,8 +534,8 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             drawText(14.0f, listStartY + 24.0f, FONT_SUBTITLE, COLOR_TEXT_MUTED, emptyMsg);
         } else {
             for (int i = 0; i < maxRows; ++i) {
-                int idx = state.scrollOffset + i;
-                if (idx >= static_cast<int>(tracks->size())) break;
+                int idx = safeScroll + i;
+                if (idx < 0 || idx >= static_cast<int>(tracks->size())) break;
                 const Track& item = (*tracks)[idx];
                 float ry = listStartY + i * ROW_HEIGHT;
                 bool sel = (idx == state.selectedIndex);

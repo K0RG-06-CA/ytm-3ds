@@ -15,6 +15,9 @@ public:
     AudioPlayer();
     ~AudioPlayer();
 
+    AudioPlayer(const AudioPlayer&) = delete;
+    AudioPlayer& operator=(const AudioPlayer&) = delete;
+
     bool init();
     void shutdown();
 
@@ -36,10 +39,12 @@ public:
 private:
     static void threadEntry(void* arg);
     void decodeLoop();
+    void stopLocked();
     void updateVisualizer(const int16_t* samples, size_t stereoFrames);
 
     bool m_initialized = false;
     bool m_ndspReady = false;
+    bool m_mpg123Ready = false;
     Thread m_thread = nullptr;
 
     std::atomic<bool> m_running{false};
@@ -56,6 +61,8 @@ private:
     std::string m_currentPath;
     AudioFormat m_currentFormat = AudioFormat::Unknown;
 
+    mutable LightLock m_apiLock{};
+    mutable LightLock m_ndspLock{};
     mutable LightLock m_visLock{};
     std::array<float, kVisBands> m_visLevels{};
 

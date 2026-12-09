@@ -27,7 +27,7 @@ public:
     static void loadSettings(AppSettings& settings);
     static void saveSettings(const AppSettings& settings);
 
-    static size_t getCacheSizeBytes();
+    static uint64_t getCacheSizeBytes();
     static int clearCache();
 };
 

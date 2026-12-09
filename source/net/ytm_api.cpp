@@ -3,6 +3,9 @@
 #include "net/http.hpp"
 #include "storage/sd_library.hpp"
 
+#include <cctype>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <jansson.h>
@@ -15,6 +18,53 @@ namespace {
 constexpr const char* kSearchUrl = "https://music.youtube.com/youtubei/v1/search?prettyPrint=false";
 constexpr const char* kBrowseUrl = "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false";
 constexpr const char* kPlayerUrl = "https://music.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+constexpr int    kMaxJsonDepth    = 32;
+constexpr size_t kMaxJsonNodes    = 25000;
+constexpr size_t kMaxLyricsBytes  = 64 * 1024;
+
+bool isValidVideoId(const std::string& id) {
+    if (id.empty() || id.size() > 16) return false;
+    for (unsigned char c : id) {
+        if (!std::isalnum(c) && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+std::string extractHttpsHost(const std::string& url) {
+    if (url.rfind("https://", 0) != 0) return {};
+    size_t start = 8;
+    size_t end = url.find_first_of(":/?#", start);
+    std::string host = (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
+    for (char& c : host) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    }
+    return host;
+}
+
+bool hostMatchesSuffix(const std::string& host, const char* suffix) {
+    if (host.empty()) return false;
+    std::string suf(suffix);
+    if (host == suf) return true;
+    if (host.size() > suf.size() + 1 &&
+        host[host.size() - suf.size() - 1] == '.' &&
+        host.compare(host.size() - suf.size(), suf.size(), suf) == 0) {
+        return true;
+    }
+    return false;
+}
+
+bool isAllowedAudioStreamUrl(const std::string& url) {
+    std::string host = extractHttpsHost(url);
+    return hostMatchesSuffix(host, "googlevideo.com");
+}
+
+bool isAllowedThumbnailUrl(const std::string& url) {
+    std::string host = extractHttpsHost(url);
+    return hostMatchesSuffix(host, "ytimg.com") ||
+           hostMatchesSuffix(host, "googleusercontent.com") ||
+           hostMatchesSuffix(host, "ggpht.com");
+}
 
 std::vector<std::string> buildWebRemixHeaders() {
     std::vector<std::string> headers = {
@@ -37,7 +87,8 @@ std::string buildAndroidMusicContext() {
 }
 
 std::string escapeJsonString(const std::string& input) {
-    json_t* s = json_string(input.c_str());
+    json_t* s = json_stringn(input.data(), input.size());
+    if (!s) return "\"\"";
     char* dumped = json_dumps(s, JSON_ENCODE_ANY);
     std::string result = dumped ? dumped : "\"\"";
     if (dumped) free(dumped);
@@ -46,25 +97,25 @@ std::string escapeJsonString(const std::string& input) {
 }
 
 double parseDurationText(const std::string& text) {
-    // Handles "m:ss" or "h:mm:ss"
-    int parts[3] = {0, 0, 0};
+    long long parts[3] = {0, 0, 0};
     int count = 0;
     size_t start = 0;
-    while (start < text.size() && count < 3) {
+    while (start < text.size()) {
+        if (count >= 3) return 0.0;
         size_t colon = text.find(':', start);
         std::string token = (colon == std::string::npos)
             ? text.substr(start)
             : text.substr(start, colon - start);
-        if (token.empty()) return 0.0;
+        if (token.empty() || token.size() > 4) return 0.0;
         for (char c : token) {
             if (c < '0' || c > '9') return 0.0;
         }
-        parts[count++] = std::atoi(token.c_str());
+        parts[count++] = std::strtoll(token.c_str(), nullptr, 10);
         if (colon == std::string::npos) break;
         start = colon + 1;
     }
-    if (count == 2) return parts[0] * 60.0 + parts[1];
-    if (count == 3) return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2];
+    if (count == 2) return static_cast<double>(parts[0] * 60LL + parts[1]);
+    if (count == 3) return static_cast<double>(parts[0] * 3600LL + parts[1] * 60LL + parts[2]);
     return 0.0;
 }
 
@@ -79,25 +130,31 @@ std::string extractRunsText(json_t* obj) {
         json_t* txt = json_object_get(item, "text");
         if (json_is_string(txt)) {
             out += json_string_value(txt);
+            if (out.size() > 256) {
+                out.resize(256);
+                break;
+            }
         }
     }
     return out;
 }
 
-void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
-    if (!node || out.size() >= maxItems) return;
+void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
+                       int depth, size_t& visited) {
+    if (!node || out.size() >= maxItems || depth > kMaxJsonDepth || visited >= kMaxJsonNodes) {
+        return;
+    }
+    ++visited;
 
     if (json_is_object(node)) {
         json_t* renderer = json_object_get(node, "musicResponsiveListItemRenderer");
         if (json_is_object(renderer)) {
             std::string videoId;
-            // Check playlistItemData.videoId
             json_t* pid = json_object_get(renderer, "playlistItemData");
             if (json_is_object(pid)) {
                 json_t* vid = json_object_get(pid, "videoId");
                 if (json_is_string(vid)) videoId = json_string_value(vid);
             }
-            // Fallback: overlay -> musicItemThumbnailOverlayRenderer -> content -> musicPlayButtonRenderer -> playNavigationEndpoint -> watchEndpoint -> videoId
             if (videoId.empty()) {
                 json_t* overlay = json_object_get(renderer, "overlay");
                 if (overlay) {
@@ -111,16 +168,16 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
                 }
             }
 
-            if (!videoId.empty()) {
+            if (isValidVideoId(videoId)) {
                 Track tr;
                 tr.id = videoId;
                 tr.source = TrackSource::YouTubeMusic;
                 tr.format = AudioFormat::Opus;
 
-                // Check if already cached on SD
-                std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" + SdLibrary::sanitizeFilename(videoId) + ".opus";
+                std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
+                                        SdLibrary::sanitizeFilename(videoId) + ".opus";
                 struct stat st {};
-                if (stat(cachePath.c_str(), &st) == 0 && st.st_size > 1024) {
+                if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024) {
                     tr.localPath = cachePath;
                     tr.cached = true;
                 }
@@ -148,7 +205,7 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
                                 double dur = parseDurationText(s);
                                 if (dur > 0.0) {
                                     tr.durationSec = dur;
-                                } else {
+                                } else if (parts.size() < 4) {
                                     parts.push_back(s);
                                 }
                             }
@@ -157,7 +214,7 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
                         }
                     }
                 }
-                // Extract album art thumbnail URL (with standard YouTube JPEG fallback)
+
                 json_t* thumbObj = json_object_get(renderer, "thumbnail");
                 json_t* mtr = thumbObj ? json_object_get(thumbObj, "musicThumbnailRenderer") : nullptr;
                 json_t* inner = mtr ? json_object_get(mtr, "thumbnail") : nullptr;
@@ -165,7 +222,12 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
                 if (json_is_array(thumbs) && json_array_size(thumbs) > 0) {
                     json_t* best = json_array_get(thumbs, json_array_size(thumbs) - 1);
                     json_t* u = best ? json_object_get(best, "url") : nullptr;
-                    if (json_is_string(u)) tr.thumbnailUrl = json_string_value(u);
+                    if (json_is_string(u)) {
+                        std::string candidate = json_string_value(u);
+                        if (isAllowedThumbnailUrl(candidate)) {
+                            tr.thumbnailUrl = std::move(candidate);
+                        }
+                    }
                 }
                 if (tr.thumbnailUrl.empty()) {
                     tr.thumbnailUrl = "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg";
@@ -182,21 +244,25 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems) {
         const char* key = nullptr;
         json_t* val = nullptr;
         json_object_foreach(node, key, val) {
-            collectMusicItems(val, out, maxItems);
-            if (out.size() >= maxItems) return;
+            collectMusicItems(val, out, maxItems, depth + 1, visited);
+            if (out.size() >= maxItems || visited >= kMaxJsonNodes) return;
         }
     } else if (json_is_array(node)) {
         size_t idx = 0;
         json_t* val = nullptr;
         json_array_foreach(node, idx, val) {
-            collectMusicItems(val, out, maxItems);
-            if (out.size() >= maxItems) return;
+            collectMusicItems(val, out, maxItems, depth + 1, visited);
+            if (out.size() >= maxItems || visited >= kMaxJsonNodes) return;
         }
     }
 }
 
-void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems) {
-    if (!node || out.size() >= maxItems) return;
+void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems,
+                      int depth, size_t& visited) {
+    if (!node || out.size() >= maxItems || depth > kMaxJsonDepth || visited >= kMaxJsonNodes) {
+        return;
+    }
+    ++visited;
 
     if (json_is_object(node)) {
         json_t* card = json_object_get(node, "musicTwoRowItemRenderer");
@@ -206,7 +272,7 @@ void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems)
             json_t* bid = be ? json_object_get(be, "browseId") : nullptr;
             if (json_is_string(bid)) {
                 std::string browseId = json_string_value(bid);
-                if (!browseId.empty() && browseId != "VLLM") {
+                if (!browseId.empty() && browseId.size() <= 128 && browseId != "VLLM") {
                     Playlist pl;
                     pl.browseId = browseId;
                     pl.title = extractRunsText(json_object_get(card, "title"));
@@ -222,15 +288,15 @@ void collectPlaylists(json_t* node, std::vector<Playlist>& out, size_t maxItems)
         const char* key = nullptr;
         json_t* val = nullptr;
         json_object_foreach(node, key, val) {
-            collectPlaylists(val, out, maxItems);
-            if (out.size() >= maxItems) return;
+            collectPlaylists(val, out, maxItems, depth + 1, visited);
+            if (out.size() >= maxItems || visited >= kMaxJsonNodes) return;
         }
     } else if (json_is_array(node)) {
         size_t idx = 0;
         json_t* val = nullptr;
         json_array_foreach(node, idx, val) {
-            collectPlaylists(val, out, maxItems);
-            if (out.size() >= maxItems) return;
+            collectPlaylists(val, out, maxItems, depth + 1, visited);
+            if (out.size() >= maxItems || visited >= kMaxJsonNodes) return;
         }
     }
 }
@@ -241,7 +307,6 @@ std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* ou
     std::vector<Track> results;
     if (query.empty()) return results;
 
-    // params "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D" filters to Songs on YouTube Music
     std::string payload = "{" + buildWebRemixContext() +
         ",\"query\":" + escapeJsonString(query) +
         ",\"params\":\"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D\"}";
@@ -253,13 +318,14 @@ std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* ou
     }
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
         if (outError) *outError = "JSON parse error";
         return results;
     }
 
-    collectMusicItems(root, results, 20);
+    size_t visited = 0;
+    collectMusicItems(root, results, 20, 0, visited);
     json_decref(root);
     return results;
 }
@@ -276,13 +342,14 @@ std::vector<Track> YtmApi::fetchHomeFeed(std::string* outError) {
     }
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
         if (outError) *outError = "JSON parse error";
         return results;
     }
 
-    collectMusicItems(root, results, 25);
+    size_t visited = 0;
+    collectMusicItems(root, results, 25, 0, visited);
     json_decref(root);
     return results;
 }
@@ -294,7 +361,6 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
         return results;
     }
 
-    // Always include Liked Songs at the top
     results.push_back({"VLLM", "Liked Songs", "Your liked YouTube Music tracks"});
 
     std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":\"FEmusic_liked_playlists\"}";
@@ -305,20 +371,21 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
     }
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
         if (outError) *outError = "Library JSON parse error";
         return results;
     }
 
-    collectPlaylists(root, results, 40);
+    size_t visited = 0;
+    collectPlaylists(root, results, 40, 0, visited);
     json_decref(root);
     return results;
 }
 
 std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std::string* outError) {
     std::vector<Track> results;
-    if (browseId.empty()) return results;
+    if (browseId.empty() || browseId.size() > 128) return results;
 
     std::string bid = browseId;
     if (bid.rfind("PL", 0) == 0 || bid.rfind("LM", 0) == 0) {
@@ -333,13 +400,14 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
     }
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
         if (outError) *outError = "Playlist JSON parse error";
         return results;
     }
 
-    collectMusicItems(root, results, 100);
+    size_t visited = 0;
+    collectMusicItems(root, results, 100, 0, visited);
     json_decref(root);
     return results;
 }
@@ -349,6 +417,11 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
                                 AudioFormat& outFormat,
                                 double& outDurationSec,
                                 std::string* outError) {
+    if (!isValidVideoId(videoId)) {
+        if (outError) *outError = "Invalid videoId";
+        return false;
+    }
+
     std::string payload = "{" + buildAndroidMusicContext() +
         ",\"videoId\":" + escapeJsonString(videoId) +
         ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
@@ -367,7 +440,7 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
     }
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
         if (outError) *outError = "Player JSON parse error";
         return false;
@@ -377,7 +450,10 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
     if (json_is_object(details)) {
         json_t* len = json_object_get(details, "lengthSeconds");
         if (json_is_string(len)) {
-            outDurationSec = std::atof(json_string_value(len));
+            double d = std::strtod(json_string_value(len), nullptr);
+            if (std::isfinite(d) && d >= 0.0 && d <= 86400.0) {
+                outDurationSec = d;
+            }
         }
     }
 
@@ -389,9 +465,8 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
         return false;
     }
 
-    // Prefer Ogg/Opus or WebM/Opus audio-only streams (itag 251 / 250 / 249)
     std::string bestUrl;
-    long bestBitrate = -1;
+    int64_t bestBitrate = -1;
     AudioFormat bestFmt = AudioFormat::Unknown;
 
     size_t idx = 0;
@@ -401,12 +476,15 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
         json_t* url = json_object_get(item, "url");
         if (!json_is_string(mime) || !json_is_string(url)) continue;
 
+        std::string candidateUrl = json_string_value(url);
+        if (!isAllowedAudioStreamUrl(candidateUrl)) continue;
+
         std::string m = json_string_value(mime);
         if (m.find("audio/") == std::string::npos) continue;
 
-        long bitrate = 0;
+        int64_t bitrate = 0;
         json_t* br = json_object_get(item, "bitrate");
-        if (json_is_integer(br)) bitrate = static_cast<long>(json_integer_value(br));
+        if (json_is_integer(br)) bitrate = static_cast<int64_t>(json_integer_value(br));
 
         AudioFormat fmt = AudioFormat::Unknown;
         if (m.find("opus") != std::string::npos) {
@@ -415,14 +493,13 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
             fmt = AudioFormat::Mp3;
         }
 
-        // Strongly prefer Opus (native libopusfile on 3DS)
         if (fmt == AudioFormat::Opus || (bestFmt == AudioFormat::Unknown && fmt != AudioFormat::Unknown)) {
             if (fmt == AudioFormat::Opus && bestFmt != AudioFormat::Opus) {
-                bestUrl = json_string_value(url);
+                bestUrl = std::move(candidateUrl);
                 bestBitrate = bitrate;
                 bestFmt = fmt;
             } else if (fmt == bestFmt && bitrate > bestBitrate) {
-                bestUrl = json_string_value(url);
+                bestUrl = std::move(candidateUrl);
                 bestBitrate = bitrate;
             }
         }
@@ -430,7 +507,7 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
 
     json_decref(root);
     if (bestUrl.empty()) {
-        if (outError) *outError = "No playable audio stream found";
+        if (outError) *outError = "No verified audio stream found";
         return false;
     }
 
@@ -449,7 +526,7 @@ bool YtmApi::downloadTrack(Track& track,
     AudioFormat fmt = track.format;
     double dur = track.durationSec;
 
-    if (url.empty()) {
+    if (url.empty() || !isAllowedAudioStreamUrl(url)) {
         if (!resolveAudioStream(track.id, url, fmt, dur, outError)) {
             return false;
         }
@@ -465,7 +542,8 @@ bool YtmApi::downloadTrack(Track& track,
         : SdLibrary::sanitizeFilename(track.id);
     std::string destPath = destDir + "/" + filename + ext;
 
-    if (!HttpClient::downloadToFile(url, destPath, cancelFlag, nullptr, outError)) {
+    if (!HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
+                                    cancelFlag, nullptr, outError)) {
         return false;
     }
 
@@ -475,13 +553,11 @@ bool YtmApi::downloadTrack(Track& track,
 }
 
 std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
-    // 1. Try local SD .lrc cache first
     auto local = SdLibrary::loadLyricsForTrack(track);
     if (!local.empty()) return local;
 
     if (track.title.empty()) return {};
 
-    // 2. Query LRCLib (same open lyrics ecosystem used by ytm-rs)
     std::string url = "https://lrclib.net/api/get?track_name=" + HttpClient::urlEncode(track.title);
     if (!track.artist.empty() && track.artist != "SD Card" && track.artist != "YouTube Music") {
         url += "&artist_name=" + HttpClient::urlEncode(track.artist);
@@ -491,7 +567,7 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
     if (!resp.ok()) return {};
 
     json_error_t jerr {};
-    json_t* root = json_loads(resp.body.c_str(), 0, &jerr);
+    json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root || !json_is_object(root)) {
         if (root) json_decref(root);
         return {};
@@ -500,7 +576,11 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
     std::string lrc;
     json_t* synced = json_object_get(root, "syncedLyrics");
     if (json_is_string(synced) && json_string_value(synced)[0]) {
-        lrc = json_string_value(synced);
+        const char* val = json_string_value(synced);
+        size_t len = json_string_length(synced);
+        if (len <= kMaxLyricsBytes) {
+            lrc.assign(val, len);
+        }
     }
     json_decref(root);
 
@@ -510,13 +590,13 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
 }
 
 std::string YtmApi::fetchThumbnailToCache(const Track& track) {
-    if (track.id.empty()) return {};
+    if (!isValidVideoId(track.id)) return {};
     SdLibrary::ensureDirectories();
 
     std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
                             SdLibrary::sanitizeFilename(track.id) + ".jpg";
     struct stat st {};
-    if (stat(cachePath.c_str(), &st) == 0 && st.st_size > 256) {
+    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256) {
         return cachePath;
     }
 
@@ -524,9 +604,10 @@ std::string YtmApi::fetchThumbnailToCache(const Track& track) {
     if (url.empty() && track.source == TrackSource::YouTubeMusic) {
         url = "https://i.ytimg.com/vi/" + track.id + "/hqdefault.jpg";
     }
-    if (url.empty()) return {};
+    if (!isAllowedThumbnailUrl(url)) return {};
 
-    if (HttpClient::downloadToFile(url, cachePath, nullptr, nullptr, nullptr)) {
+    if (HttpClient::downloadToFile(url, cachePath, HttpClient::kMaxThumbnailBytes,
+                                   nullptr, nullptr, nullptr)) {
         return cachePath;
     }
     return {};

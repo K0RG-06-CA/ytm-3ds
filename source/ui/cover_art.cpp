@@ -4,16 +4,21 @@
 #include <algorithm>
 #include <csetjmp>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <jpeglib.h>
 #include <mpg123.h>
-#include <vector>
+#include <sys/stat.h>
 
 namespace ytm {
 
 namespace {
 
-constexpr int kTexSize = 128;
+constexpr int    kTexSize         = 128;
+constexpr size_t kMaxJpegBytes    = 4 * 1024 * 1024; // 4 MB max JPEG input
+constexpr unsigned kMaxSrcDim     = 4096;
+constexpr unsigned kMaxDecodedDim = 1024;
+constexpr long   kMaxJpegMemBytes = 4 * 1024 * 1024; // Cap libjpeg internal allocations
 
 struct JpegErrMgr {
     jpeg_error_mgr pub;
@@ -31,37 +36,70 @@ inline uint32_t mortonOffset(uint32_t x, uint32_t y) {
            ((x & 4) << 2) | ((y & 4) << 3);
 }
 
-bool decodeJpegCommon(jpeg_decompress_struct& cinfo,
-                      std::vector<uint8_t>& outRgb,
-                      int& outW,
-                      int& outH) {
+// Pure-C decoding helper (no C++ objects with non-trivial destructors across longjmp)
+bool decodeJpegToRawRgb(jpeg_decompress_struct& cinfo,
+                        uint8_t** outRgb,
+                        int& outW,
+                        int& outH) {
+    *outRgb = nullptr;
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         return false;
     }
+
+    // Validate header dimensions BEFORE jpeg_start_decompress() allocates internal buffers
+    if (cinfo.image_width == 0 || cinfo.image_height == 0 ||
+        cinfo.image_width > kMaxSrcDim || cinfo.image_height > kMaxSrcDim) {
+        jpeg_abort_decompress(&cinfo);
+        return false;
+    }
+
     cinfo.out_color_space = JCS_RGB;
-    // Use libjpeg DCT downscaling when source is large (saves RAM & CPU on 3DS)
-    if (cinfo.image_width >= 512 && cinfo.image_height >= 512) {
+    if (cinfo.mem) {
+        cinfo.mem->max_memory_to_use = kMaxJpegMemBytes;
+    }
+
+    unsigned maxDim = std::max(cinfo.image_width, cinfo.image_height);
+    if (maxDim >= 1024) {
+        cinfo.scale_num = 1;
+        cinfo.scale_denom = 8;
+    } else if (maxDim >= 512) {
         cinfo.scale_num = 1;
         cinfo.scale_denom = 4;
-    } else if (cinfo.image_width >= 256 && cinfo.image_height >= 256) {
+    } else if (maxDim >= 256) {
         cinfo.scale_num = 1;
         cinfo.scale_denom = 2;
     }
 
-    jpeg_start_decompress(&cinfo);
-    outW = static_cast<int>(cinfo.output_width);
-    outH = static_cast<int>(cinfo.output_height);
-    if (outW <= 0 || outH <= 0 || outW > 1024 || outH > 1024) {
-        jpeg_finish_decompress(&cinfo);
+    if (!jpeg_start_decompress(&cinfo)) {
+        jpeg_abort_decompress(&cinfo);
         return false;
     }
 
+    if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
+        cinfo.output_width > kMaxDecodedDim || cinfo.output_height > kMaxDecodedDim ||
+        cinfo.output_components != 3) {
+        jpeg_abort_decompress(&cinfo);
+        return false;
+    }
+
+    outW = static_cast<int>(cinfo.output_width);
+    outH = static_cast<int>(cinfo.output_height);
     size_t rowStride = static_cast<size_t>(outW) * 3;
-    outRgb.resize(rowStride * static_cast<size_t>(outH));
+    size_t totalBytes = rowStride * static_cast<size_t>(outH);
+
+    auto* buf = static_cast<uint8_t*>(malloc(totalBytes));
+    if (!buf) {
+        jpeg_abort_decompress(&cinfo);
+        return false;
+    }
+    *outRgb = buf;
 
     while (cinfo.output_scanline < cinfo.output_height) {
-        JSAMPROW rowPtr = outRgb.data() + static_cast<size_t>(cinfo.output_scanline) * rowStride;
-        jpeg_read_scanlines(&cinfo, &rowPtr, 1);
+        JSAMPROW rowPtr = buf + static_cast<size_t>(cinfo.output_scanline) * rowStride;
+        if (jpeg_read_scanlines(&cinfo, &rowPtr, 1) != 1) {
+            jpeg_abort_decompress(&cinfo);
+            return false;
+        }
     }
 
     jpeg_finish_decompress(&cinfo);
@@ -95,13 +133,11 @@ bool CoverArt::uploadRgb24(const uint8_t* rgb, int srcW, int srcH) {
 
     auto* dst = static_cast<uint32_t*>(m_tex.data);
 
-    // Center-crop to square so non-square thumbnails (e.g. 16:9 YouTube video thumbs) look clean
     int cropSize = std::min(srcW, srcH);
     int cropX = (srcW - cropSize) / 2;
     int cropY = (srcH - cropSize) / 2;
 
     for (int y = 0; y < kTexSize; ++y) {
-        // Flip V for PICA200 texture coordinates
         int ty = kTexSize - 1 - y;
         float fy = (static_cast<float>(y) + 0.5f) * static_cast<float>(cropSize) / static_cast<float>(kTexSize);
         int sy = std::min(srcH - 1, std::max(0, cropY + static_cast<int>(fy)));
@@ -111,12 +147,9 @@ bool CoverArt::uploadRgb24(const uint8_t* rgb, int srcW, int srcH) {
             int sx = std::min(srcW - 1, std::max(0, cropX + static_cast<int>(fx)));
 
             const uint8_t* p = rgb + (static_cast<size_t>(sy) * static_cast<size_t>(srcW) + static_cast<size_t>(sx)) * 3;
-            uint32_t r = p[0];
-            uint32_t g = p[1];
-            uint32_t b = p[2];
-
-            // PICA200 GPU_RGBA8 stores R in MSB, A in LSB (ABGR little-endian u32)
-            uint32_t abgr = (r << 24) | (g << 16) | (b << 8) | 0xFFu;
+            uint32_t abgr = (static_cast<uint32_t>(p[0]) << 24) |
+                            (static_cast<uint32_t>(p[1]) << 16) |
+                            (static_cast<uint32_t>(p[2]) << 8)  | 0xFFu;
 
             uint32_t tileIdx = (static_cast<uint32_t>(ty) >> 3) * (kTexSize >> 3) +
                                (static_cast<uint32_t>(x) >> 3);
@@ -141,55 +174,74 @@ bool CoverArt::uploadRgb24(const uint8_t* rgb, int srcW, int srcH) {
 }
 
 bool CoverArt::loadFromJpegFile(const std::string& path) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 16 || static_cast<size_t>(st.st_size) > kMaxJpegBytes) {
+        return false;
+    }
+
     FILE* fp = fopen(path.c_str(), "rb");
     if (!fp) return false;
 
     jpeg_decompress_struct cinfo{};
     JpegErrMgr jerr{};
+    uint8_t* volatile rgbBuf = nullptr;
+    int w = 0, h = 0;
+
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpegErrorExit;
 
     if (setjmp(jerr.setjmpBuf)) {
         jpeg_destroy_decompress(&cinfo);
         fclose(fp);
+        free(rgbBuf);
         return false;
     }
 
     jpeg_create_decompress(&cinfo);
     jpeg_stdio_src(&cinfo, fp);
 
-    std::vector<uint8_t> rgb;
-    int w = 0, h = 0;
-    bool ok = decodeJpegCommon(cinfo, rgb, w, h);
+    uint8_t* raw = nullptr;
+    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
+    rgbBuf = raw;
 
     jpeg_destroy_decompress(&cinfo);
     fclose(fp);
 
-    return ok && uploadRgb24(rgb.data(), w, h);
+    bool uploaded = ok && rgbBuf && uploadRgb24(rgbBuf, w, h);
+    free(rgbBuf);
+    return uploaded;
 }
 
 bool CoverArt::loadFromJpegMemory(const uint8_t* data, size_t size) {
-    if (!data || size < 16) return false;
+    if (!data || size < 16 || size > kMaxJpegBytes) return false;
 
     jpeg_decompress_struct cinfo{};
     JpegErrMgr jerr{};
+    uint8_t* volatile rgbBuf = nullptr;
+    int w = 0, h = 0;
+
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = jpegErrorExit;
 
     if (setjmp(jerr.setjmpBuf)) {
         jpeg_destroy_decompress(&cinfo);
+        free(rgbBuf);
         return false;
     }
 
     jpeg_create_decompress(&cinfo);
     jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(size));
 
-    std::vector<uint8_t> rgb;
-    int w = 0, h = 0;
-    bool ok = decodeJpegCommon(cinfo, rgb, w, h);
+    uint8_t* raw = nullptr;
+    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
+    rgbBuf = raw;
 
     jpeg_destroy_decompress(&cinfo);
-    return ok && uploadRgb24(rgb.data(), w, h);
+
+    bool uploaded = ok && rgbBuf && uploadRgb24(rgbBuf, w, h);
+    free(rgbBuf);
+    return uploaded;
 }
 
 bool CoverArt::loadFromMp3File(const std::string& mp3Path) {
@@ -200,14 +252,13 @@ bool CoverArt::loadFromMp3File(const std::string& mp3Path) {
     bool loaded = false;
 
     if (mpg123_open(mh, mp3Path.c_str()) == MPG123_OK) {
-        mpg123_scan(mh);
+        // Parse leading ID3v2 tags without full-file scan
         mpg123_id3v1* v1 = nullptr;
         mpg123_id3v2* v2 = nullptr;
-        if (mpg123_id3(mh, &v1, &v2) == MPG123_OK && v2 && v2->pictures > 0) {
+        if (mpg123_id3(mh, &v1, &v2) == MPG123_OK && v2 && v2->picture && v2->pictures > 0) {
             for (size_t i = 0; i < v2->pictures; ++i) {
                 const auto& pic = v2->picture[i];
-                if (pic.data && pic.size > 32) {
-                    // Check JPEG magic bytes (FF D8 FF)
+                if (pic.data && pic.size > 32 && pic.size <= kMaxJpegBytes) {
                     if (pic.data[0] == 0xFF && pic.data[1] == 0xD8 && pic.data[2] == 0xFF) {
                         if (loadFromJpegMemory(pic.data, pic.size)) {
                             loaded = true;

@@ -5,17 +5,22 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mpg123.h>
 #include <opusfile.h>
+#include <sys/stat.h>
 
 namespace ytm {
 
 namespace {
 
-constexpr size_t kBufferFrames = 4096; // Stereo frames per DSP buffer (~85 ms @ 48 kHz)
-constexpr size_t kBufferSamples = kBufferFrames * 2;
-constexpr size_t kBufferBytes = kBufferSamples * sizeof(int16_t);
+constexpr size_t kBufferFrames    = 4096;
+constexpr size_t kBufferSamples   = kBufferFrames * 2;
+constexpr size_t kBufferBytes     = kBufferSamples * sizeof(int16_t);
 constexpr size_t kThreadStackSize = 64 * 1024;
+constexpr int    kMinSampleRate   = 8000;
+constexpr int    kMaxSampleRate   = 96000;
+constexpr int    kMaxOpusHoles    = 16;
 
 struct WavDecoder {
     FILE* fp = nullptr;
@@ -27,8 +32,15 @@ struct WavDecoder {
     size_t bytesRead = 0;
 
     bool open(const std::string& path) {
+        struct stat st {};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 44) {
+            return false;
+        }
+        int64_t fileSize = static_cast<int64_t>(st.st_size);
+
         fp = fopen(path.c_str(), "rb");
         if (!fp) return false;
+
         char header[12];
         if (fread(header, 1, 12, fp) != 12 || memcmp(header, "RIFF", 4) != 0 || memcmp(header + 8, "WAVE", 4) != 0) {
             close();
@@ -40,10 +52,12 @@ struct WavDecoder {
             char chunkId[4];
             uint32_t chunkSize = 0;
             if (fread(chunkId, 1, 4, fp) != 4 || fread(&chunkSize, 4, 1, fp) != 1) break;
-            if (chunkSize > 0x7FFFFFFFu) {
+            if (chunkSize >= 0x7FFFFFFFu) {
                 close();
                 return false;
             }
+            uint32_t paddedSkip = chunkSize + (chunkSize & 1u);
+
             if (memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16) {
                 uint16_t audioFmt = 0, ch = 0, bps = 0;
                 uint32_t sr = 0;
@@ -55,11 +69,13 @@ struct WavDecoder {
                     close();
                     return false;
                 }
-                if (chunkSize > 16 && fseek(fp, static_cast<long>(chunkSize - 16), SEEK_CUR) != 0) {
+                uint32_t extra = paddedSkip - 16;
+                if (extra > 0 && fseek(fp, static_cast<long>(extra), SEEK_CUR) != 0) {
                     close();
                     return false;
                 }
-                if (audioFmt != 1 || bps != 16 || (ch != 1 && ch != 2) || sr < 8000 || sr > 96000) {
+                if (audioFmt != 1 || bps != 16 || (ch != 1 && ch != 2) ||
+                    sr < static_cast<uint32_t>(kMinSampleRate) || sr > static_cast<uint32_t>(kMaxSampleRate)) {
                     close();
                     return false;
                 }
@@ -68,11 +84,23 @@ struct WavDecoder {
                 bitsPerSample = bps;
                 gotFmt = true;
             } else if (memcmp(chunkId, "data", 4) == 0) {
-                dataStart = ftell(fp);
-                dataBytes = chunkSize;
+                long pos = ftell(fp);
+                if (pos < 0 || pos >= fileSize) {
+                    close();
+                    return false;
+                }
+                dataStart = pos;
+                int64_t avail = fileSize - static_cast<int64_t>(dataStart);
+                int64_t maxSafe = static_cast<int64_t>(std::numeric_limits<long>::max()) - static_cast<int64_t>(dataStart);
+                int64_t clamped = std::min<int64_t>({static_cast<int64_t>(chunkSize), avail, maxSafe});
+                if (clamped <= 0) {
+                    close();
+                    return false;
+                }
+                dataBytes = static_cast<size_t>(clamped);
                 gotData = true;
             } else {
-                if (fseek(fp, static_cast<long>(chunkSize), SEEK_CUR) != 0) break;
+                if (fseek(fp, static_cast<long>(paddedSkip), SEEK_CUR) != 0) break;
             }
         }
         if (!gotFmt || !gotData) {
@@ -83,7 +111,7 @@ struct WavDecoder {
     }
 
     size_t readStereoFrames(int16_t* dst, size_t maxFrames) {
-        if (!fp || bytesRead >= dataBytes) return 0;
+        if (!fp || !dst || bytesRead >= dataBytes) return 0;
         size_t bytesPerFrame = static_cast<size_t>(channels) * sizeof(int16_t);
         size_t remFrames = (dataBytes - bytesRead) / bytesPerFrame;
         size_t toRead = std::min(maxFrames, remFrames);
@@ -94,7 +122,6 @@ struct WavDecoder {
             bytesRead += n * bytesPerFrame;
             return n;
         } else {
-            // Mono -> duplicate to stereo
             size_t n = fread(dst, sizeof(int16_t), toRead, fp);
             bytesRead += n * sizeof(int16_t);
             for (size_t i = n; i > 0; --i) {
@@ -106,14 +133,19 @@ struct WavDecoder {
         }
     }
 
-    void seekFrames(int64_t frame) {
-        if (!fp) return;
+    bool seekFrames(int64_t frame) {
+        if (!fp) return false;
         size_t bytesPerFrame = static_cast<size_t>(channels) * sizeof(int16_t);
         int64_t maxF = static_cast<int64_t>(dataBytes / bytesPerFrame);
         if (frame < 0) frame = 0;
         if (frame > maxF) frame = maxF;
-        bytesRead = static_cast<size_t>(frame) * bytesPerFrame;
-        fseek(fp, dataStart + static_cast<long>(bytesRead), SEEK_SET);
+        size_t newOffset = static_cast<size_t>(frame) * bytesPerFrame;
+        long targetPos = dataStart + static_cast<long>(newOffset);
+        if (targetPos < dataStart || fseek(fp, targetPos, SEEK_SET) != 0) {
+            return false;
+        }
+        bytesRead = newOffset;
+        return true;
     }
 
     int64_t totalFrames() const {
@@ -131,6 +163,8 @@ struct WavDecoder {
 } // namespace
 
 AudioPlayer::AudioPlayer() {
+    LightLock_Init(&m_apiLock);
+    LightLock_Init(&m_ndspLock);
     LightLock_Init(&m_visLock);
     m_visLevels.fill(0.0f);
 }
@@ -140,33 +174,61 @@ AudioPlayer::~AudioPlayer() {
 }
 
 bool AudioPlayer::init() {
-    if (m_initialized) return true;
+    LightLock_Lock(&m_apiLock);
+    if (m_initialized) {
+        bool ok = m_ndspReady && m_pcmBuf[0] && m_pcmBuf[1];
+        LightLock_Unlock(&m_apiLock);
+        return ok;
+    }
 
-    mpg123_init();
-
-    if (R_SUCCEEDED(ndspInit())) {
-        m_ndspReady = true;
-        ndspSetOutputMode(NDSP_OUTPUT_STEREO);
-        ndspChnReset(0);
-        ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
-        ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
-        float mix[12] = {1.0f, 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        ndspChnSetMix(0, mix);
+    if (mpg123_init() == MPG123_OK) {
+        m_mpg123Ready = true;
     }
 
     for (int i = 0; i < 2; ++i) {
         m_pcmBuf[i] = static_cast<int16_t*>(linearAlloc(kBufferBytes));
+        if (!m_pcmBuf[i]) {
+            for (int j = 0; j < i; ++j) {
+                linearFree(m_pcmBuf[j]);
+                m_pcmBuf[j] = nullptr;
+            }
+            if (m_mpg123Ready) { mpg123_exit(); m_mpg123Ready = false; }
+            LightLock_Unlock(&m_apiLock);
+            return false;
+        }
         memset(&m_waveBuf[i], 0, sizeof(ndspWaveBuf));
         m_waveBuf[i].data_vaddr = m_pcmBuf[i];
         m_waveBuf[i].status = NDSP_WBUF_DONE;
     }
 
+    if (R_FAILED(ndspInit())) {
+        for (int i = 0; i < 2; ++i) {
+            linearFree(m_pcmBuf[i]);
+            m_pcmBuf[i] = nullptr;
+        }
+        if (m_mpg123Ready) { mpg123_exit(); m_mpg123Ready = false; }
+        LightLock_Unlock(&m_apiLock);
+        return false;
+    }
+
+    m_ndspReady = true;
+    LightLock_Lock(&m_ndspLock);
+    ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+    ndspChnReset(0);
+    ndspChnSetInterp(0, NDSP_INTERP_LINEAR);
+    ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
+    float mix[12] = {1.0f, 1.0f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    ndspChnSetMix(0, mix);
+    LightLock_Unlock(&m_ndspLock);
+
     m_initialized = true;
-    return m_ndspReady;
+    LightLock_Unlock(&m_apiLock);
+    return true;
 }
 
 void AudioPlayer::shutdown() {
-    stop();
+    LightLock_Lock(&m_apiLock);
+    stopLocked();
     for (int i = 0; i < 2; ++i) {
         if (m_pcmBuf[i]) {
             linearFree(m_pcmBuf[i]);
@@ -177,19 +239,28 @@ void AudioPlayer::shutdown() {
         ndspExit();
         m_ndspReady = false;
     }
-    if (m_initialized) {
+    if (m_mpg123Ready) {
         mpg123_exit();
-        m_initialized = false;
+        m_mpg123Ready = false;
     }
+    m_initialized = false;
+    LightLock_Unlock(&m_apiLock);
 }
 
 bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
-    if (!m_initialized || !m_ndspReady) return false;
-    stop();
+    LightLock_Lock(&m_apiLock);
+    if (!m_initialized || !m_ndspReady || !m_pcmBuf[0] || !m_pcmBuf[1]) {
+        LightLock_Unlock(&m_apiLock);
+        return false;
+    }
+    stopLocked();
 
     m_currentPath = path;
     m_currentFormat = (format == AudioFormat::Unknown) ? SdLibrary::detectFormat(path) : format;
-    if (m_currentFormat == AudioFormat::Unknown) return false;
+    if (m_currentFormat == AudioFormat::Unknown) {
+        LightLock_Unlock(&m_apiLock);
+        return false;
+    }
 
     m_stopRequested.store(false);
     m_paused.store(false);
@@ -201,21 +272,34 @@ bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
     m_playing.store(true);
 
     s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
-    m_thread = threadCreate(AudioPlayer::threadEntry, this, kThreadStackSize, prio - 1, -2, false);
+    if (R_FAILED(svcGetThreadPriority(&prio, CUR_THREAD_HANDLE))) {
+        prio = 0x30;
+    }
+    s32 audioPrio = std::max<s32>(0x18, prio - 1);
+    m_thread = threadCreate(AudioPlayer::threadEntry, this, kThreadStackSize, audioPrio, -2, false);
     if (!m_thread) {
         m_running.store(false);
         m_playing.store(false);
+        LightLock_Unlock(&m_apiLock);
         return false;
     }
+    LightLock_Unlock(&m_apiLock);
     return true;
 }
 
 void AudioPlayer::stop() {
+    LightLock_Lock(&m_apiLock);
+    stopLocked();
+    LightLock_Unlock(&m_apiLock);
+}
+
+void AudioPlayer::stopLocked() {
     m_stopRequested.store(true);
     m_paused.store(false);
     if (m_ndspReady) {
+        LightLock_Lock(&m_ndspLock);
         ndspChnSetPaused(0, false);
+        LightLock_Unlock(&m_ndspLock);
     }
     if (m_thread) {
         threadJoin(m_thread, U64_MAX);
@@ -223,7 +307,9 @@ void AudioPlayer::stop() {
         m_thread = nullptr;
     }
     if (m_ndspReady) {
+        LightLock_Lock(&m_ndspLock);
         ndspChnWaveBufClear(0);
+        LightLock_Unlock(&m_ndspLock);
     }
     m_running.store(false);
     m_playing.store(false);
@@ -237,7 +323,9 @@ void AudioPlayer::setPaused(bool paused) {
     if (!m_playing.load()) return;
     m_paused.store(paused);
     if (m_ndspReady) {
+        LightLock_Lock(&m_ndspLock);
         ndspChnSetPaused(0, paused);
+        LightLock_Unlock(&m_ndspLock);
     }
 }
 
@@ -246,8 +334,9 @@ void AudioPlayer::togglePause() {
 }
 
 void AudioPlayer::seekRelative(double deltaSec) {
-    if (!m_playing.load()) return;
-    m_seekDeltaSec.fetch_add(static_cast<int>(deltaSec));
+    if (!m_playing.load() || !std::isfinite(deltaSec)) return;
+    double clamped = std::max(-3600.0, std::min(3600.0, deltaSec));
+    m_seekDeltaSec.fetch_add(static_cast<int>(clamped));
 }
 
 double AudioPlayer::getPositionSec() const {
@@ -275,16 +364,21 @@ void AudioPlayer::updateVisualizer(const int16_t* samples, size_t stereoFrames) 
     size_t slice = std::max<size_t>(1, stereoFrames / kVisBands);
 
     for (int b = 0; b < kVisBands; ++b) {
-        double sum = 0.0;
         size_t start = static_cast<size_t>(b) * slice;
         size_t end = std::min(stereoFrames, start + slice);
+        if (start >= end) {
+            bands[b] = 0.08f;
+            continue;
+        }
+        double sum = 0.0;
+        size_t count = 0;
         for (size_t i = start; i < end; i += 4) {
             float l = static_cast<float>(samples[i * 2]) / 32768.0f;
             float r = static_cast<float>(samples[i * 2 + 1]) / 32768.0f;
             sum += std::fabs(l) + std::fabs(r);
+            ++count;
         }
-        size_t count = std::max<size_t>(1, (end - start) / 4);
-        float level = static_cast<float>(sum / (count * 2.0)) * 2.6f;
+        float level = (count > 0) ? (static_cast<float>(sum / (count * 2.0)) * 2.6f) : 0.08f;
         bands[b] = std::min(1.0f, std::max(0.08f, level));
     }
 
@@ -300,6 +394,12 @@ void AudioPlayer::threadEntry(void* arg) {
 }
 
 void AudioPlayer::decodeLoop() {
+    if (!m_pcmBuf[0] || !m_pcmBuf[1]) {
+        m_playing.store(false);
+        m_running.store(false);
+        return;
+    }
+
     mpg123_handle* mh = nullptr;
     OggOpusFile* of = nullptr;
     WavDecoder wav;
@@ -308,19 +408,28 @@ void AudioPlayer::decodeLoop() {
     int64_t totalFrames = 0;
     bool opened = false;
 
-    if (m_currentFormat == AudioFormat::Mp3) {
+    if (m_currentFormat == AudioFormat::Mp3 && m_mpg123Ready) {
         int err = 0;
         mh = mpg123_new(nullptr, &err);
-        if (mh && mpg123_open(mh, m_currentPath.c_str()) == MPG123_OK) {
-            long rate = 0;
-            int channels = 0, enc = 0;
-            if (mpg123_getformat(mh, &rate, &channels, &enc) == MPG123_OK) {
-                mpg123_format_none(mh);
-                mpg123_format(mh, rate, MPG123_STEREO, MPG123_ENC_SIGNED_16);
-                sampleRate = static_cast<int>(rate);
-                off_t len = mpg123_length(mh);
-                totalFrames = (len > 0) ? static_cast<int64_t>(len) : 0;
-                opened = true;
+        if (mh) {
+            // Force stereo S16 output BEFORE opening so format negotiation is guaranteed
+            mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_FORCE_STEREO, 0.0);
+            mpg123_format_none(mh);
+            static constexpr long kRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
+            for (long r : kRates) {
+                mpg123_format(mh, r, MPG123_STEREO, MPG123_ENC_SIGNED_16);
+            }
+            if (mpg123_open(mh, m_currentPath.c_str()) == MPG123_OK) {
+                long rate = 0;
+                int channels = 0, enc = 0;
+                if (mpg123_getformat(mh, &rate, &channels, &enc) == MPG123_OK &&
+                    channels == 2 && enc == MPG123_ENC_SIGNED_16 &&
+                    rate >= kMinSampleRate && rate <= kMaxSampleRate) {
+                    sampleRate = static_cast<int>(rate);
+                    off_t len = mpg123_length(mh);
+                    totalFrames = (len > 0) ? static_cast<int64_t>(len) : 0;
+                    opened = true;
+                }
             }
         }
     } else if (m_currentFormat == AudioFormat::Opus) {
@@ -352,17 +461,20 @@ void AudioPlayer::decodeLoop() {
     m_sampleRate.store(sampleRate);
     m_totalSamples.store(totalFrames);
 
+    LightLock_Lock(&m_ndspLock);
     ndspChnWaveBufClear(0);
     ndspChnSetRate(0, static_cast<float>(sampleRate));
     ndspChnSetFormat(0, NDSP_FORMAT_STEREO_PCM16);
-    ndspChnSetPaused(0, false);
+    ndspChnSetPaused(0, m_paused.load());
+    LightLock_Unlock(&m_ndspLock);
 
     for (int i = 0; i < 2; ++i) {
-        m_waveBuf[i].status = NDSP_WBUF_DONE;
+        __atomic_store_n(&m_waveBuf[i].status, static_cast<u8>(NDSP_WBUF_DONE), __ATOMIC_RELEASE);
     }
 
     int curBuf = 0;
     bool eof = false;
+    int consecutiveHoles = 0;
 
     while (!m_stopRequested.load() && !eof) {
         if (m_paused.load()) {
@@ -370,24 +482,32 @@ void AudioPlayer::decodeLoop() {
             continue;
         }
 
-        // Handle pending relative seek
+        // Handle pending relative seek with overflow-safe 64-bit arithmetic
         int delta = m_seekDeltaSec.exchange(0);
         if (delta != 0) {
-            int64_t target = m_playedSamples.load() + static_cast<int64_t>(delta) * sampleRate;
+            int64_t deltaSamples = static_cast<int64_t>(delta) * static_cast<int64_t>(sampleRate);
+            int64_t cur = m_playedSamples.load();
+            int64_t target = (deltaSamples < 0 && cur < -deltaSamples) ? 0 : (cur + deltaSamples);
             if (target < 0) target = 0;
             if (totalFrames > 0 && target > totalFrames) target = totalFrames;
 
             if (mh) {
-                mpg123_seek(mh, static_cast<off_t>(target), SEEK_SET);
+                int64_t maxOff = static_cast<int64_t>(std::numeric_limits<off_t>::max());
+                off_t seekTarget = static_cast<off_t>(std::min(target, maxOff));
+                off_t actual = mpg123_seek(mh, seekTarget, SEEK_SET);
+                if (actual >= 0) m_playedSamples.store(static_cast<int64_t>(actual));
             } else if (of) {
-                op_pcm_seek(of, static_cast<ogg_int64_t>(target));
+                if (op_pcm_seek(of, static_cast<ogg_int64_t>(target)) == 0) {
+                    m_playedSamples.store(target);
+                }
             } else if (wav.fp) {
-                wav.seekFrames(target);
+                if (wav.seekFrames(target)) {
+                    m_playedSamples.store(target);
+                }
             }
-            m_playedSamples.store(target);
         }
 
-        if (m_waveBuf[curBuf].status != NDSP_WBUF_DONE) {
+        if (__atomic_load_n(&m_waveBuf[curBuf].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE) {
             svcSleepThread(5 * 1000 * 1000);
             continue;
         }
@@ -396,14 +516,31 @@ void AudioPlayer::decodeLoop() {
         if (mh) {
             size_t doneBytes = 0;
             int r = mpg123_read(mh, reinterpret_cast<unsigned char*>(m_pcmBuf[curBuf]), kBufferBytes, &doneBytes);
-            framesDecoded = doneBytes / (2 * sizeof(int16_t));
-            if (r == MPG123_DONE || (r != MPG123_OK && framesDecoded == 0)) {
+            if (r == MPG123_NEW_FORMAT) {
+                long newRate = 0;
+                int ch = 0, enc = 0;
+                if (mpg123_getformat(mh, &newRate, &ch, &enc) == MPG123_OK &&
+                    ch == 2 && enc == MPG123_ENC_SIGNED_16 &&
+                    newRate >= kMinSampleRate && newRate <= kMaxSampleRate) {
+                    sampleRate = static_cast<int>(newRate);
+                    m_sampleRate.store(sampleRate);
+                    LightLock_Lock(&m_ndspLock);
+                    ndspChnSetRate(0, static_cast<float>(sampleRate));
+                    LightLock_Unlock(&m_ndspLock);
+                } else {
+                    eof = true;
+                }
+            } else if (r == MPG123_DONE || (r != MPG123_OK && doneBytes == 0)) {
                 eof = true;
             }
+            framesDecoded = doneBytes / (2 * sizeof(int16_t));
         } else if (of) {
             int r = op_read_stereo(of, m_pcmBuf[curBuf], static_cast<int>(kBufferSamples));
             if (r > 0) {
                 framesDecoded = static_cast<size_t>(r);
+                consecutiveHoles = 0;
+            } else if (r == OP_HOLE && ++consecutiveHoles <= kMaxOpusHoles) {
+                continue; // Recoverable page discontinuity
             } else {
                 eof = true;
             }
@@ -421,14 +558,18 @@ void AudioPlayer::decodeLoop() {
             m_waveBuf[curBuf].nsamples = static_cast<u32>(framesDecoded);
             m_waveBuf[curBuf].looping = false;
             DSP_FlushDataCache(m_pcmBuf[curBuf], framesDecoded * 2 * sizeof(int16_t));
+
+            LightLock_Lock(&m_ndspLock);
             ndspChnWaveBufAdd(0, &m_waveBuf[curBuf]);
+            LightLock_Unlock(&m_ndspLock);
             curBuf ^= 1;
         }
     }
 
-    // Drain remaining DSP buffers if finished naturally
+    // Drain remaining DSP buffers using atomic acquire loads
     while (!m_stopRequested.load() &&
-           (m_waveBuf[0].status != NDSP_WBUF_DONE || m_waveBuf[1].status != NDSP_WBUF_DONE)) {
+           (__atomic_load_n(&m_waveBuf[0].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE ||
+            __atomic_load_n(&m_waveBuf[1].status, __ATOMIC_ACQUIRE) != NDSP_WBUF_DONE)) {
         svcSleepThread(10 * 1000 * 1000);
     }
 
