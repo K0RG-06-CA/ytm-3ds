@@ -71,7 +71,6 @@ private:
 
     u32* m_socBuffer = nullptr;
     bool m_socReady = false;
-    bool m_gspLcdReady = false;
     bool m_ptmuReady = false;
     bool m_acReady = false;
 

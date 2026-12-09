@@ -70,8 +70,9 @@ std::vector<std::string> buildWebRemixHeaders() {
     std::vector<std::string> headers = {
         "Origin: https://music.youtube.com",
         "Referer: https://music.youtube.com/",
+        "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
         "X-YouTube-Client-Name: 67",
-        "X-YouTube-Client-Version: 1.20241127.01.00"
+        "X-YouTube-Client-Version: 1.20260707.12.00"
     };
     auto auth = YtmAuth::buildAuthHeaders();
     headers.insert(headers.end(), auth.begin(), auth.end());
@@ -79,7 +80,7 @@ std::vector<std::string> buildWebRemixHeaders() {
 }
 
 std::string buildWebRemixContext() {
-    return R"("context":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20241127.01.00","hl":"en","gl":"US"}})";
+    return R"("context":{"client":{"clientName":"WEB_REMIX","clientVersion":"1.20260707.12.00","hl":"en","gl":"US"}})";
 }
 
 std::string buildVisionOsContext() {

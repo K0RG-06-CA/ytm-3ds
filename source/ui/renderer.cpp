@@ -639,7 +639,7 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
             {"Shuffle", "Randomize queue", state.settings.shuffle ? "ON" : "OFF", true, state.settings.shuffle},
             {"Repeat", "Off / All / One", repeatStr, false, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent", "Metro highlight color", accentNameForIndex(state.settings.accentIndex), false, true},
-            {"Clear Cache", "YTM-3DS v1.0.3", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false, false}
+            {"Clear Cache", "YTM-3DS v1.0.4", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false, false}
         };
         totalItems = 10;
 
@@ -967,7 +967,7 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent) {
             {"Shuffle Queue", state.settings.shuffle ? "ON" : "OFF", state.settings.shuffle},
             {"Repeat Mode", repeatStr, state.settings.repeat != RepeatMode::Off},
             {"Metro Accent Color", accentNameForIndex(state.settings.accentIndex), true},
-            {"Clear Cache (v1.0.3)", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false}
+            {"Clear Cache (v1.0.4)", state.cacheSizeLabel.empty() ? "CLEAR" : truncate(state.cacheSizeLabel, 8), false}
         };
         for (int i = 0; i < VISIBLE_ROWS; ++i) {
             int idx = safeScroll + i;

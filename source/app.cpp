@@ -24,16 +24,14 @@ App::~App() {
 bool App::init() {
     if (m_initialized) return true;
 
-    // Enable New 3DS / New 2DS XL 804 MHz CPU + L2 cache speedup and background CPU budget
+    // Enable New 3DS / New 2DS XL 804 MHz CPU + L2 cache speedup
     osSetSpeedupEnable(true);
-    APT_SetAppCpuTimeLimit(30);
     srand(static_cast<unsigned>(osGetTime()));
 
     gfxInitDefault();
     m_gfxReady = true;
 
     m_romfsReady  = R_SUCCEEDED(romfsInit());
-    m_gspLcdReady = R_SUCCEEDED(gspLcdInit());
     m_ptmuReady   = R_SUCCEEDED(ptmuInit());
     m_acReady     = R_SUCCEEDED(acInit());
 
@@ -77,6 +75,9 @@ bool App::init() {
 
     updateSystemStatus();
     refreshCacheSizeLabel();
+    if (m_activeTab == PivotTab::Library && signedIn && !m_settings.offlineOnly && m_wifiConnected) {
+        loadLibraryPlaylists();
+    }
     m_initialized = true;
     return true;
 }
@@ -119,7 +120,6 @@ void App::shutdown() {
     }
     if (m_acReady)     { acExit();     m_acReady = false; }
     if (m_ptmuReady)   { ptmuExit();   m_ptmuReady = false; }
-    if (m_gspLcdReady) { gspLcdExit(); m_gspLcdReady = false; }
     if (m_romfsReady)  { romfsExit();  m_romfsReady = false; }
     if (m_gfxReady)    { gfxExit();    m_gfxReady = false; }
 }
@@ -133,9 +133,8 @@ void App::aptHookCallback(APT_HookType hook, void* param) {
         if (self->m_player.isPlaying() && !self->m_player.isPaused()) {
             self->m_player.setPaused(true);
         }
-        if (self->m_gspLcdReady && self->m_backlightsOff) {
-            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
-            self->m_backlightsOff = false;
+        if (self->m_backlightsOff) {
+            self->setBacklightsOff(false);
         }
         self->m_manualScreenOff = false;
         if (self->m_sleepDisabled) {
@@ -143,19 +142,22 @@ void App::aptHookCallback(APT_HookType hook, void* param) {
             self->m_sleepDisabled = false;
         }
     } else if (hook == APTHOOK_ONRESTORE) {
-        if (self->m_gspLcdReady) {
-            GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
-            self->m_backlightsOff = false;
+        if (self->m_backlightsOff) {
+            self->setBacklightsOff(false);
         }
     }
 }
 
 void App::setBacklightsOff(bool off) {
-    if (m_backlightsOff == off || !m_gspLcdReady) return;
-    Result res = off ? GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH)
-                     : GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
-    if (R_SUCCEEDED(res)) {
-        m_backlightsOff = off;
+    if (m_backlightsOff == off) return;
+    // Open gsp::Lcd only for the duration of the backlight toggle; holding it open blocks HOME Menu.
+    if (R_SUCCEEDED(gspLcdInit())) {
+        Result res = off ? GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH)
+                         : GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+        gspLcdExit();
+        if (R_SUCCEEDED(res)) {
+            m_backlightsOff = off;
+        }
     }
 }
 
@@ -699,6 +701,9 @@ void App::handleTouch(const touchPosition& touch) {
         if (!m_loginPortal.isRunning()) {
             startLoginPortal();
         }
+        return;
+    } else if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail && m_playlists.empty()) {
+        loadLibraryPlaylists();
         return;
     }
 
