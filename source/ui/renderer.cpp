@@ -984,6 +984,34 @@ void Renderer::renderBottomScreenAero(const RenderState& state) {
     drawAeroSpriteCentered(aero_btn_next_idx, 204.0f, cy, 0.55f, 38.0f);
     drawAeroSpriteCentered(state.sleepTimerActive ? aero_btn_sleep_on_idx : aero_btn_sleep_idx,
                            274.0f, cy, 0.55f, 38.0f);
+
+    // Dark glyph overlays: the orb pictograms are pale on pale (low
+    // luminance contrast), so redraw transport glyphs in deep navy.
+    {
+        const u32 glyphDark = C2D_Color32(0x08, 0x18, 0x28, 0xFF);
+        // Previous: two left-pointing triangles
+        C2D_DrawTriangle(58.0f, cy - 8.0f, 58.0f, cy + 8.0f, 46.0f, cy, 0.62f, glyphDark);
+        C2D_DrawTriangle(48.0f, cy - 8.0f, 48.0f, cy + 8.0f, 36.0f, cy, 0.62f, glyphDark);
+        // Next: two right-pointing triangles
+        C2D_DrawTriangle(194.0f, cy - 8.0f, 194.0f, cy + 8.0f, 206.0f, cy, 0.62f, glyphDark);
+        C2D_DrawTriangle(204.0f, cy - 8.0f, 204.0f, cy + 8.0f, 216.0f, cy, 0.62f, glyphDark);
+        // Play / Pause orb (center y is cy-2, matching the sprite)
+        if (state.playing && !state.paused) {
+            C2D_DrawRectSolid(122.0f, cy - 11.0f, 0.62f, 5.0f, 18.0f, glyphDark);
+            C2D_DrawRectSolid(130.0f, cy - 11.0f, 0.62f, 5.0f, 18.0f, glyphDark);
+        } else {
+            C2D_DrawTriangle(121.0f, cy - 11.0f, 121.0f, cy + 7.0f, 137.0f, cy - 2.0f, 0.62f, glyphDark);
+        }
+        // Sleep: dark disc with Z (white when timer active, steel when not)
+        C2D_DrawCircleSolid(274.0f, cy, 0.62f, 11.0f, glyphDark);
+        if (state.sleepTimerActive) {
+            drawCircleOutline(274.0f, cy, 13.5f, 2.0f, AERO_ACCENT_GREEN, glyphDark);
+        }
+        drawTextCentered(274.0f, cy - 7.0f, FONT_SUBTITLE,
+                         state.sleepTimerActive ? C2D_Color32(0xFF, 0xFF, 0xFF, 0xFF)
+                                                : C2D_Color32(0x9F, 0xB6, 0xC9, 0xFF),
+                         "Z");
+    }
 }
 
 // ============================================================================
@@ -1343,6 +1371,15 @@ void Renderer::renderBottomScreen(const RenderState& state, u32 accent, u32 acce
     drawIconCentered(icons_prev_idx, 52.0f, cy, 22.0f);
     C2D_DrawCircleSolid(128.0f, cy, 0.4f, 21.0f, accent);
     drawIconCentered((state.playing && !state.paused) ? icons_pause_idx : icons_play_idx, 128.0f, cy, 24.0f);
+    {
+        u32 glyphColor = readableTextOn(accent);
+        if (state.playing && !state.paused) {
+            C2D_DrawRectSolid(122.0f, cy - 8.0f, 0.5f, 4.5f, 16.0f, glyphColor);
+            C2D_DrawRectSolid(129.5f, cy - 8.0f, 0.5f, 4.5f, 16.0f, glyphColor);
+        } else {
+            C2D_DrawTriangle(122.0f, cy - 9.0f, 122.0f, cy + 9.0f, 137.0f, cy, 0.5f, glyphColor);
+        }
+    }
     drawCircleOutline(204.0f, cy, 19.0f, 1.6f, COLOR_TEXT_SECOND, COLOR_BG);
     drawIconCentered(icons_next_idx, 204.0f, cy, 22.0f);
     drawCircleOutline(276.0f, cy, 19.0f, 1.6f, COLOR_TEXT_MUTED,

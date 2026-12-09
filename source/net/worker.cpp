@@ -1,6 +1,7 @@
 #include "net/worker.hpp"
 #include "net/ytm_api.hpp"
 #include "storage/sd_library.hpp"
+#include "ui/cover_art.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -85,6 +86,7 @@ bool sameJobKey(const NetJob& a, const NetJob& b) {
         case NetJobType::StreamTrack:
         case NetJobType::DownloadTrack:
         case NetJobType::FetchCover:
+        case NetJobType::DecodeCover:
         case NetJobType::FetchLyrics:
             return a.track.id == b.track.id;
         case NetJobType::SearchSongs:
@@ -420,9 +422,25 @@ void NetWorker::executeJob(const NetJob& job) {
             break;
         }
         case NetJobType::FetchCover: {
-            // Silent background fetch (don't overwrite active toast)
+            // Silent background fetch (don't overwrite active toast).
+            // Decode here so the main thread only uploads the texture.
             res.coverPath = YtmApi::fetchThumbnailToCache(job.track, cancelPtr);
-            res.ok = !res.coverPath.empty();
+            res.ok = !res.coverPath.empty() &&
+                     CoverArt::decodeJpegFileToRgb(res.coverPath, res.imageRgb, res.imageW, res.imageH);
+            break;
+        }
+        case NetJobType::DecodeCover: {
+            bool got = false;
+            if (!job.track.localPath.empty() && job.track.format == AudioFormat::Mp3) {
+                got = CoverArt::decodeMp3CoverToRgb(job.track.localPath, res.imageRgb, res.imageW, res.imageH);
+            }
+            if (!got && !job.track.id.empty()) {
+                std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
+                                        SdLibrary::sanitizeFilename(job.track.id) + ".jpg";
+                got = CoverArt::decodeJpegFileToRgb(cachedJpg, res.imageRgb, res.imageW, res.imageH);
+                if (got) res.coverPath = cachedJpg;
+            }
+            res.ok = got;
             break;
         }
         case NetJobType::FetchLyrics: {

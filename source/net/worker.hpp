@@ -20,7 +20,8 @@ enum class NetJobType {
     StreamTrack,       // Download to SD cache and play
     DownloadTrack,     // Permanent offline download to SD music folder
     DownloadPlaylist,  // Bulk permanent download of a playlist
-    FetchCover,        // Background thumbnail download
+    FetchCover,        // Background thumbnail download + decode
+    DecodeCover,       // Local cover decode (MP3 APIC / cached JPEG)
     FetchLyrics,       // Background LRCLib synced lyrics fetch
     ScanSdLibrary,     // SD music scan + cache size (off main thread)
     FetchCacheSize,    // Cache directory size only (off main thread)
@@ -47,6 +48,9 @@ struct NetResult {
     std::string query;
     std::string title;
     std::string coverPath;
+    std::vector<uint8_t> imageRgb;
+    int imageW = 0;
+    int imageH = 0;
     int savedCount = 0;
     int totalCount = 0;
     uint64_t cacheBytes = 0;

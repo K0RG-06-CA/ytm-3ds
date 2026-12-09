@@ -476,6 +476,12 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     };
     ReqZeroizer reqGuard{req};
     char buf[2048];
+    struct BufZeroizer {
+        char* p;
+        size_t n;
+        ~BufZeroizer() { mbedtls_platform_zeroize(p, n); }
+    };
+    BufZeroizer bufGuard{buf, sizeof(buf)};
     size_t contentLength = 0;
     int clCount = 0;
     bool clInvalid = false;
@@ -514,6 +520,9 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                 while (p < hdrs.size()) {
                     size_t nl = hdrs.find("\r\n", p);
                     std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                    if (!line.empty() && (line[0] == ' ' || line[0] == '\t')) {
+                        clInvalid = true; // folded header line: reject framing tricks
+                    }
                     if (line.size() > 15 && strncasecmp(line.c_str(), "Content-Length:", 15) == 0) {
                         ++clCount;
                         const char* p = line.c_str() + 15;
@@ -566,6 +575,12 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     size_t firstLineEnd = hdrs.find("\r\n");
     std::string reqLine = (firstLineEnd == std::string::npos) ? hdrs : hdrs.substr(0, firstLineEnd);
 
+    if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+        sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Portal expired</body></html>");
+        outMsg = "Wi-Fi Portal expired (3 min timeout)";
+        return false;
+    }
+
     if (reqLine.rfind("GET /favicon.ico ", 0) == 0) {
         sendNoContent(clientFd);
         return true;
@@ -604,6 +619,8 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                 : "Too many failed PIN attempts. Portal closed.";
             sendHttpResponse(clientFd, 403, "Forbidden", buildLoginPage(err, proxyUrl, proxyToken));
             outMsg = "Portal: wrong PIN";
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
             return false;
         }
 
@@ -623,6 +640,8 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
             sendHttpResponse(clientFd, 400, "Bad Request",
                              buildLoginPage("Invalid proxy URL or token.", proxyUrl, ""));
             outMsg = "Portal: invalid proxy input";
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
             return false;
         }
         bool hasProxy = !proxyUrl.empty() && proxyUrl.size() <= 256 && proxyToken.size() <= 256;
@@ -645,6 +664,7 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                                      : "YouTube Music account saved on your 3DS / 2DS."));
                 outMsg = hasProxy ? "Signed in + Proxy saved!" : "Signed in via Wi-Fi portal!";
                 outSignedIn = true;
+                zeroizeStr(proxyToken);
                 return true;
             } else {
                 sendHttpResponse(clientFd, 400, "Bad Request",
@@ -659,12 +679,16 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                              buildSuccessPage("Stream Proxy URL and Token saved on your 3DS / 2DS."));
             outMsg = "Stream Proxy saved!";
             outProxySaved = true;
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
             return true;
         }
 
         sendHttpResponse(clientFd, 400, "Bad Request",
                          buildLoginPage("Enter a Proxy URL or YouTube Music cookies.", proxyUrl, proxyToken));
         outMsg = "Portal: nothing submitted";
+        zeroizeStr(cookiesText);
+        zeroizeStr(proxyToken);
         return false;
     }
 

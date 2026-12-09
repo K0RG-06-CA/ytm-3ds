@@ -1,6 +1,8 @@
 #pragma once
 
 #include <citro2d.h>
+#include <cstdint>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -21,6 +23,15 @@ public:
     bool loadFromJpegMemory(const uint8_t* data, size_t size);
     bool loadFromMp3File(const std::string& mp3Path);
     void clear();
+
+    // Worker-thread decode without any GPU texture work. The caller copies
+    // the RGB24 pixels and hands them back via uploadDecoded() on the
+    // render thread.
+    static bool decodeJpegFileToRgb(const std::string& path, std::vector<uint8_t>& outRgb,
+                                    int& outW, int& outH);
+    static bool decodeMp3CoverToRgb(const std::string& path, std::vector<uint8_t>& outRgb,
+                                    int& outW, int& outH);
+    bool uploadDecoded(const uint8_t* rgb, int w, int h);
 
     bool isLoaded() const { return m_loaded; }
     C2D_Image image() const { return m_image; }

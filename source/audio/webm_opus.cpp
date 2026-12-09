@@ -577,6 +577,8 @@ bool WebmOpusDecoder::decodeBlockData(const uint8_t* data, size_t len) {
     bool anyOk = false;
     for (size_t fsz : frameSizes) {
         if (pos + fsz > len) break;
+        // Bound heap growth from one crafted max-frame laced block.
+        if (m_pcmQueue.size() > 512 * 1024) break;
         if (decodeSingleOpusPacket(data + pos, fsz)) anyOk = true;
         pos += fsz;
     }
@@ -761,7 +763,7 @@ bool WebmOpusDecoder::seekFrames(int64_t targetFrame, int64_t* outActualFrame) {
     }
 
     if (!seekPos(m_fp, bestOffset)) return false;
-    opus_decoder_ctl(m_dec, OPUS_RESET_STATE);
+    if (opus_decoder_ctl(m_dec, OPUS_RESET_STATE) != OPUS_OK) return false;
     m_curClusterStart = -1;
     m_curClusterEnd = -1;
     m_curBlockGroupEnd = -1;

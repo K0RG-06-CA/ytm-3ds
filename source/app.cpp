@@ -359,7 +359,16 @@ void App::pollWorkerResults() {
             case NetJobType::FetchCover:
                 if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
                     m_cacheDirty = true;
-                    m_coverArt.loadFromJpegFile(res.coverPath);
+                    if (!res.imageRgb.empty()) {
+                        m_coverArt.uploadDecoded(res.imageRgb.data(), res.imageW, res.imageH);
+                    }
+                }
+                break;
+
+            case NetJobType::DecodeCover:
+                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id &&
+                    !res.imageRgb.empty()) {
+                    m_coverArt.uploadDecoded(res.imageRgb.data(), res.imageW, res.imageH);
                 }
                 break;
 
@@ -971,9 +980,15 @@ void App::startPlaybackLocal(const Track& track) {
     m_statusBanner.clear();
     m_statusTimerFrames = 0;
 
-    // Cover texture upload must stay on the render thread, but lyric file
-    // IO/parse runs on the worker (FetchLyrics checks the local .lrc first).
-    loadCoverArtLocal(track);
+    // Cover decode and lyric IO/parse run on the worker. The main thread
+    // only uploads the finished texture (DecodeCover/FetchCover results).
+    m_coverArt.clear();
+    {
+        NetJob covDecJob;
+        covDecJob.type = NetJobType::DecodeCover;
+        covDecJob.track = track;
+        m_netWorker.enqueue(std::move(covDecJob));
+    }
     enqueueLyricsIfNeeded();
 
     // Fetch uncached cover art in the background without blocking UI
@@ -1142,24 +1157,6 @@ void App::reloadAccount() {
         m_statusBanner = "No valid cookies.txt on SD (press A for Wi-Fi Sign-In)";
     }
     m_statusTimerFrames = 200;
-}
-
-void App::loadCoverArtLocal(const Track& track) {
-    m_coverArt.clear();
-
-    // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline)
-    if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
-        if (m_coverArt.loadFromMp3File(track.localPath)) {
-            return;
-        }
-    }
-
-    // 2. Cached JPEG thumbnail on SD card
-    if (!track.id.empty()) {
-        std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
-                                SdLibrary::sanitizeFilename(track.id) + ".jpg";
-        m_coverArt.loadFromJpegFile(cachedJpg);
-    }
 }
 
 void App::enqueueLyricsIfNeeded() {

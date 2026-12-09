@@ -181,6 +181,13 @@ AudioPlayer::AudioPlayer() {
 
 AudioPlayer::~AudioPlayer() {
     shutdown();
+    // Last resort: never destroy this object while its decode thread may
+    // still dereference it. Normal paths join with a bound first.
+    if (m_thread) {
+        threadJoin(m_thread, U64_MAX);
+        threadFree(m_thread);
+        m_thread = nullptr;
+    }
 }
 
 bool AudioPlayer::init() {
@@ -411,7 +418,15 @@ void AudioPlayer::togglePause() {
 void AudioPlayer::seekRelative(double deltaSec) {
     if (!m_playing.load() || !std::isfinite(deltaSec)) return;
     double clamped = std::max(-3600.0, std::min(3600.0, deltaSec));
-    m_seekDeltaSec.fetch_add(static_cast<int>(clamped));
+    int add = static_cast<int>(clamped);
+    // Saturating accumulate: repeated seeks cannot overflow the int.
+    int cur = m_seekDeltaSec.load();
+    while (true) {
+        int next = cur + add;
+        if (next > 3600) next = 3600;
+        if (next < -3600) next = -3600;
+        if (m_seekDeltaSec.compare_exchange_weak(cur, next)) break;
+    }
 }
 
 double AudioPlayer::getPositionSec() const {
@@ -507,9 +522,12 @@ void AudioPlayer::decodeLoop() {
     if (m_currentFormat == AudioFormat::Mp3 && m_mpg123Ready.load()) {
         int err = 0;
         mh = mpg123_new(nullptr, &err);
+        if (mh && mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_FORCE_STEREO, 0.0) != MPG123_OK) {
+            mpg123_delete(mh);
+            mh = nullptr;
+        }
         if (mh) {
             // Force stereo S16 output BEFORE opening so format negotiation is guaranteed
-            mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_FORCE_STEREO, 0.0);
             mpg123_format_none(mh);
             static constexpr long kRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
             for (long r : kRates) {

@@ -49,7 +49,6 @@ private:
     void downloadSelectedTrack();
     void downloadSelectedPlaylist();
     void reloadAccount();
-    void loadCoverArtLocal(const Track& track);
     void enqueueLyricsIfNeeded();
     void refreshCacheSizeLabel();
     uint32_t enqueueJob(NetJob job);

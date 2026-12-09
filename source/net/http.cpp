@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 #include <limits>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace ytm {
 
@@ -420,7 +421,7 @@ bool HttpClient::downloadToFile(const std::string& url,
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 
-    bool flushOk = (fflush(fp) == 0 && ferror(fp) == 0);
+    bool flushOk = (fflush(fp) == 0 && fsync(fileno(fp)) == 0 && ferror(fp) == 0);
     bool closeOk = (fclose(fp) == 0);
     if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);

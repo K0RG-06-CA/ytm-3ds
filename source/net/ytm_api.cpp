@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <jansson.h>
+#include <mbedtls/platform_util.h>
 #include <sys/stat.h>
 
 namespace ytm {
@@ -518,6 +519,9 @@ void YtmApi::setProxy(const std::string& url, const std::string& token) {
     while (!g_proxyUrl.empty() && g_proxyUrl.back() == '/') {
         g_proxyUrl.pop_back();
     }
+    if (!g_proxyToken.empty()) {
+        mbedtls_platform_zeroize(&g_proxyToken[0], g_proxyToken.size());
+    }
     g_proxyToken = token;
     for (unsigned char c : g_proxyToken) {
         if (c <= 0x20 || c == 0x7F) { // control/space in token breaks header safety
@@ -957,6 +961,13 @@ bool YtmApi::downloadTrack(Track& track,
     proxyUrl = g_proxyUrl;
     proxyToken = g_proxyToken;
     LightLock_Unlock(&g_proxyLock);
+    struct TokenZeroizer {
+        std::string& s;
+        ~TokenZeroizer() {
+            if (!s.empty()) mbedtls_platform_zeroize(&s[0], s.size());
+        }
+    };
+    TokenZeroizer tokenGuard{proxyToken};
 
     bool allowPlainHttp = false;
     if (isValidProxyUrl(proxyUrl, allowPlainHttp)) {
