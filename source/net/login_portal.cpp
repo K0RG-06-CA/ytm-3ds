@@ -78,6 +78,42 @@ std::string htmlEscape(const std::string& s) {
     return out;
 }
 
+bool sendAll(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    int idleTries = 0;
+    while (sent < len) {
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int pr = ::poll(&pfd, 1, 1500);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) {
+            if (++idleTries >= 3) return false;
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            return false;
+        }
+        size_t chunk = len - sent;
+        if (chunk > 1024) chunk = 1024;
+        ssize_t n = send(fd, data + sent, chunk, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                svcSleepThread(2 * 1000 * 1000); // 2 ms backoff
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) return false;
+        sent += static_cast<size_t>(n);
+        idleTries = 0;
+    }
+    return true;
+}
+
 void sendHttpResponse(int fd, int status, const char* statusText, const std::string& html) {
     char hdr[256];
     int hlen = snprintf(hdr, sizeof(hdr),
@@ -87,20 +123,46 @@ void sendHttpResponse(int fd, int status, const char* statusText, const std::str
                         "Cache-Control: no-store\r\n"
                         "Connection: close\r\n\r\n",
                         status, statusText, static_cast<unsigned>(html.size()));
-    auto sendAll = [&](const char* data, size_t len) {
-        size_t sent = 0;
-        while (sent < len) {
-            struct pollfd pfd {};
-            pfd.fd = fd;
-            pfd.events = POLLOUT;
-            if (::poll(&pfd, 1, 1500) <= 0) break;
-            ssize_t n = send(fd, data + sent, len - sent, 0);
-            if (n <= 0) break;
-            sent += static_cast<size_t>(n);
+    if (hlen <= 0) return;
+
+    std::string resp;
+    resp.reserve(static_cast<size_t>(hlen) + html.size());
+    resp.append(hdr, static_cast<size_t>(hlen));
+    resp.append(html);
+    sendAll(fd, resp.data(), resp.size());
+}
+
+void sendNoContent(int fd) {
+    static constexpr const char kResp[] =
+        "HTTP/1.1 204 No Content\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    sendAll(fd, kResp, sizeof(kResp) - 1);
+}
+
+// Graceful TCP half-close + drain so 3DS soc:u sends FIN instead of RST on close().
+void gracefulClose(int fd) {
+    shutdown(fd, SHUT_WR);
+    char drain[256];
+    u64 deadline = osGetTime() + 500; // Wait up to 500 ms for peer FIN
+    while (osGetTime() < deadline) {
+        struct pollfd pfd {};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int pr = ::poll(&pfd, 1, 50);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
         }
-    };
-    if (hlen > 0) sendAll(hdr, static_cast<size_t>(hlen));
-    sendAll(html.data(), html.size());
+        if (pr == 0) continue;
+        ssize_t n = recv(fd, drain, sizeof(drain), 0);
+        if (n == 0) break; // Peer cleanly closed
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            break;
+        }
+    }
+    close(fd);
 }
 
 std::string buildLoginPage(const std::string& errorMsg) {
@@ -188,7 +250,7 @@ bool LoginPortal::start(uint16_t port) {
     addr.sin_port = htons(port);
     addr.sin_addr.s_addr = INADDR_ANY;
 
-    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 2) < 0) {
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0 || listen(fd, 5) < 0) {
         close(fd);
         return false;
     }
@@ -227,29 +289,35 @@ void LoginPortal::stop() {
 LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
     if (m_listenFd < 0) return LoginPortalEvent::None;
 
-    struct sockaddr_in clientAddr {};
-    socklen_t clientLen = sizeof(clientAddr);
-    int clientFd = accept(m_listenFd, reinterpret_cast<struct sockaddr*>(&clientAddr), &clientLen);
-    if (clientFd < 0) {
-        return LoginPortalEvent::None;
-    }
+    LoginPortalEvent lastEvent = LoginPortalEvent::None;
+    for (int handled = 0; handled < 4; ++handled) {
+        struct sockaddr_in clientAddr {};
+        socklen_t clientLen = sizeof(clientAddr);
+        int clientFd = accept(m_listenFd, reinterpret_cast<struct sockaddr*>(&clientAddr), &clientLen);
+        if (clientFd < 0) {
+            break;
+        }
 
-    int flags = fcntl(clientFd, F_GETFL, 0);
-    if (flags >= 0) {
-        fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
-    }
+        int flags = fcntl(clientFd, F_GETFL, 0);
+        if (flags >= 0) {
+            fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+        }
 
-    std::string msg;
-    bool signedIn = false;
-    handleClient(clientFd, msg, signedIn);
-    close(clientFd);
+        std::string msg;
+        bool signedIn = false;
+        handleClient(clientFd, msg, signedIn);
+        gracefulClose(clientFd);
 
-    if (outMessage && !msg.empty()) *outMessage = msg;
-    if (signedIn) {
-        stop();
-        return LoginPortalEvent::SignedIn;
+        if (outMessage && !msg.empty()) *outMessage = msg;
+        if (signedIn) {
+            stop();
+            return LoginPortalEvent::SignedIn;
+        }
+        if (!msg.empty()) {
+            lastEvent = LoginPortalEvent::Error;
+        }
     }
-    return msg.empty() ? LoginPortalEvent::None : LoginPortalEvent::Error;
+    return lastEvent;
 }
 
 bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSignedIn) {
@@ -258,16 +326,31 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     char buf[2048];
     size_t contentLength = 0;
     size_t headerEnd = std::string::npos;
+    u64 deadline = osGetTime() + 3000;
 
-    while (req.size() < kMaxHttpReqBytes) {
+    while (req.size() < kMaxHttpReqBytes && osGetTime() < deadline) {
         struct pollfd pfd {};
         pfd.fd = clientFd;
         pfd.events = POLLIN;
-        int pr = ::poll(&pfd, 1, 1500);
-        if (pr <= 0) break;
+        int pr = ::poll(&pfd, 1, 200);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            // If a browser opened a speculative preconnect socket without sending data, don't stall
+            if (req.empty() && osGetTime() + 2400 < deadline) continue;
+            if (req.empty()) break;
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) break;
 
         ssize_t n = recv(clientFd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         req.append(buf, static_cast<size_t>(n));
 
         if (headerEnd == std::string::npos) {
@@ -294,6 +377,15 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
             size_t bodyHave = req.size() - (headerEnd + 4);
             if (bodyHave >= contentLength) break;
         }
+    }
+
+    if (req.empty()) {
+        return false;
+    }
+
+    if (req.rfind("GET /favicon.ico", 0) == 0) {
+        sendNoContent(clientFd);
+        return true;
     }
 
     if (req.rfind("GET ", 0) == 0) {
