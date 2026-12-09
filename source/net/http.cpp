@@ -373,11 +373,25 @@ bool HttpClient::downloadToFile(const std::string& url,
             if (outError) *outError = hdrErr;
             return false;
         }
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
+        if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList) != CURLE_OK) {
+            curl_slist_free_all(headerList);
+            fclose(fp);
+            remove(tmpPath.c_str());
+            curl_easy_cleanup(curl);
+            if (outError) *outError = "Failed to configure HTTP request";
+            return false;
+        }
     }
 
     if (userAgent && userAgent[0] != '\0') {
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent);
+        if (curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent) != CURLE_OK) {
+            if (headerList) curl_slist_free_all(headerList);
+            fclose(fp);
+            remove(tmpPath.c_str());
+            curl_easy_cleanup(curl);
+            if (outError) *outError = "Failed to configure HTTP request";
+            return false;
+        }
     }
 
     FileDownloadCtx ctx;

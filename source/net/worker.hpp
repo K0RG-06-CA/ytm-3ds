@@ -74,6 +74,7 @@ public:
     void cancelStreamOnly();
 
     bool isBusy() const { return m_busy.load(); }
+    bool isStarted() const { return m_started.load(); }
     std::string progressText() const;
     std::vector<NetResult> takeResults();
 

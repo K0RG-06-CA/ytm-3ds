@@ -54,8 +54,10 @@ void NetWorker::stop() {
             joined = R_SUCCEEDED(threadJoin(m_thread, 250ULL * 1000ULL * 1000ULL));
         }
         if (!joined) {
-            // Timed out: report and keep the handle. Never free resources a
-            // live thread may still use; caller proceeds without teardown.
+            // Timed out: restore started state so a retry (destructor or an
+            // explicit second stop) can rejoin. Never free the handle or
+            // clear state a live thread may still touch.
+            m_started.store(true);
             setProgressText("Worker stop timed out");
             m_busy.store(false);
             return;
@@ -135,6 +137,12 @@ uint32_t NetWorker::enqueue(NetJob job) {
                     it->type == NetJobType::ClearCache ||
                     it->type == NetJobType::DownloadPlaylist) {
                     if (it->cancelFlag) it->cancelFlag->store(true);
+                    NetResult evictedRes;
+                    evictedRes.type = it->type;
+                    evictedRes.seq = it->seq;
+                    evictedRes.generation = it->generation;
+                    evictedRes.cancelled = true;
+                    m_results.push_back(std::move(evictedRes));
                     m_jobs.erase(it);
                     evicted = true;
                     break;
@@ -158,9 +166,11 @@ uint32_t NetWorker::enqueue(NetJob job) {
             m_runningCancel->store(true);
         }
     }
-    // Deduplicate queued jobs by type + key for every job type.
+    // Deduplicate queued jobs by type + key for every job type. A new
+    // StreamTrack supersedes ALL queued streams, not only same-track ones.
     for (auto it = m_jobs.begin(); it != m_jobs.end();) {
-        if (sameJobKey(*it, job)) {
+        if (sameJobKey(*it, job) ||
+            (job.type == NetJobType::StreamTrack && it->type == NetJobType::StreamTrack)) {
             it->cancelFlag->store(true);
             if (it->type == NetJobType::StreamTrack) {
                 NetResult dropped;

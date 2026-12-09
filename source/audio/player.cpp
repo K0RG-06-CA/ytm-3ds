@@ -668,7 +668,15 @@ void AudioPlayer::decodeLoop() {
 
         if (framesDecoded > 0) {
             updateVisualizer(m_pcmBuf[curBuf], framesDecoded);
-            m_playedSamples.fetch_add(static_cast<int64_t>(framesDecoded));
+            {
+                int64_t curPlayed = m_playedSamples.load();
+                int64_t addPlayed = static_cast<int64_t>(framesDecoded);
+                if (curPlayed <= INT64_MAX - addPlayed) {
+                    m_playedSamples.fetch_add(addPlayed);
+                } else {
+                    m_playedSamples.store(INT64_MAX);
+                }
+            }
 
             memset(&m_waveBuf[curBuf], 0, sizeof(ndspWaveBuf));
             m_waveBuf[curBuf].data_vaddr = m_pcmBuf[curBuf];

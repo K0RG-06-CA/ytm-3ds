@@ -470,6 +470,11 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
 bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSignedIn, bool& outProxySaved) {
     std::string req;
     req.reserve(4096);
+    struct ReqZeroizer {
+        std::string& s;
+        ~ReqZeroizer() { zeroizeStr(s); }
+    };
+    ReqZeroizer reqGuard{req};
     char buf[2048];
     size_t contentLength = 0;
     int clCount = 0;

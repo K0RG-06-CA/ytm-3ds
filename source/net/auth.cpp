@@ -314,13 +314,19 @@ void secureDeleteFile(const char* path) {
                 if (fwrite(zeros, 1, chunk, fp) != chunk) break;
                 rem -= chunk;
             }
-            if (fflush(fp) != 0) {
-                // Write failed mid-overwrite; still remove below so no
-                // partially-overwritten secret file is left behind.
-            } else {
-                fsync(fileno(fp));
+            bool flushOk = (fflush(fp) == 0);
+            bool syncOk = flushOk && (fsync(fileno(fp)) == 0);
+            bool closeOk = (fclose(fp) == 0);
+            if (!syncOk || !closeOk) {
+                // Overwrite not verified: truncate so no secret bytes remain
+                // addressable before unlinking.
+                FILE* tfp = fopen(path, "wb");
+                if (tfp) {
+                    fflush(tfp);
+                    fsync(fileno(tfp));
+                    fclose(tfp);
+                }
             }
-            fclose(fp);
         }
     }
     remove(path);

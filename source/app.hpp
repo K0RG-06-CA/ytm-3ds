@@ -53,7 +53,7 @@ private:
     void enqueueLyricsIfNeeded();
     void refreshCacheSizeLabel();
     uint32_t enqueueJob(NetJob job);
-    void enqueueSdScan();
+    uint32_t enqueueSdScan();
     void setCacheSizeLabel(uint64_t bytes);
     void processAptSuspend();
 

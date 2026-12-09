@@ -66,13 +66,14 @@ public:
     void render(const RenderState& state);
 
     static u32 accentColorForIndex(int idx);
+    static u32 accentTextColorForIndex(int idx);
     static const char* accentNameForIndex(int idx);
     static const char* wallpaperNameFor(AeroWallpaper wp);
 
 private:
     void ensureAeroWallpaper(AeroWallpaper wp);
-    void renderTopScreen(const RenderState& state, u32 accent);
-    void renderBottomScreen(const RenderState& state, u32 accent);
+    void renderTopScreen(const RenderState& state, u32 accent, u32 accentText);
+    void renderBottomScreen(const RenderState& state, u32 accent, u32 accentText);
     void renderTopScreenAero(const RenderState& state);
     void renderBottomScreenAero(const RenderState& state);
 

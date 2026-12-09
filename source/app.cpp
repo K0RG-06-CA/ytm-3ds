@@ -76,8 +76,7 @@ bool App::init() {
     } else {
         m_activeTab = PivotTab::Search;
     }
-    m_sdScanInitialPending = true;
-    enqueueSdScan();
+    m_sdScanInitialPending = (enqueueSdScan() != 0);
 
     updateSystemStatus();
     if (m_activeTab == PivotTab::Library && signedIn && !m_settings.offlineOnly && m_wifiConnected) {
@@ -112,6 +111,9 @@ void App::shutdown() {
     if (m_rendererReady) {
         m_renderer.shutdown();
         m_rendererReady = false;
+    }
+    if (m_netWorker.isStarted()) {
+        m_netWorker.stop(); // retry join before HTTP/socket teardown
     }
     HttpClient::shutdown();
     YtmAuth::clear();
@@ -149,6 +151,7 @@ void App::processAptSuspend() {
             m_player.setPaused(true);
         }
         m_netWorker.cancelAll();
+        m_lyricsFetchedOnline = false;
         m_loginPortal.stop();
         // Backlights stay as-is during suspend; ONRESTORE powers them on.
         m_manualScreenOff = false;
@@ -361,13 +364,18 @@ void App::pollWorkerResults() {
                 break;
 
             case NetJobType::FetchLyrics:
-                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
+                if (res.cancelled) {
+                    m_lyricsFetchedOnline = false; // allow retry on next toggle/play
+                } else if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
                     m_currentLyrics = std::move(res.lyrics);
                 }
                 break;
 
             case NetJobType::ScanSdLibrary:
-                if (res.cancelled) break;
+                if (res.cancelled) {
+                    m_sdScanInitialPending = false;
+                    break;
+                }
                 m_sdTracks = std::move(res.tracks);
                 setCacheSizeLabel(res.cacheBytes);
                 if (m_sdScanInitialPending) {
@@ -391,7 +399,11 @@ void App::pollWorkerResults() {
 
             case NetJobType::ClearCache:
                 m_cacheDirty = true;
-                m_statusBanner = "Cleared " + std::to_string(res.savedCount) + " cached files from SD";
+                if (res.cancelled) {
+                    m_statusBanner = "Cache clear stopped after " + std::to_string(res.savedCount) + " files";
+                } else {
+                    m_statusBanner = "Cleared " + std::to_string(res.savedCount) + " cached files from SD";
+                }
                 m_statusTimerFrames = 180;
                 refreshCacheSizeLabel();
                 break;
@@ -590,6 +602,7 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
         }
         if (m_netWorker.isBusy()) {
             m_netWorker.cancelAll();
+            m_lyricsFetchedOnline = false;
             m_statusBanner = "Cancelling...";
             m_statusTimerFrames = 120;
             return;
@@ -1174,10 +1187,10 @@ uint32_t App::enqueueJob(NetJob job) {
     return seq;
 }
 
-void App::enqueueSdScan() {
+uint32_t App::enqueueSdScan() {
     NetJob job;
     job.type = NetJobType::ScanSdLibrary;
-    m_netWorker.enqueue(std::move(job));
+    return m_netWorker.enqueue(std::move(job));
 }
 
 void App::setCacheSizeLabel(uint64_t bytes) {

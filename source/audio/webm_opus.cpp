@@ -39,12 +39,12 @@ bool readExact(FILE* fp, void* dst, size_t n) {
 }
 
 int64_t tellPos(FILE* fp) {
-    return static_cast<int64_t>(ftell(fp));
+    return static_cast<int64_t>(ftello(fp));
 }
 
 bool seekPos(FILE* fp, int64_t pos) {
     if (pos < 0) return false;
-    return fseek(fp, static_cast<long>(pos), SEEK_SET) == 0;
+    return fseeko(fp, static_cast<off_t>(pos), SEEK_SET) == 0;
 }
 
 bool readElementId(FILE* fp, uint32_t& outId) {
@@ -492,7 +492,7 @@ bool WebmOpusDecoder::decodeSingleOpusPacket(const uint8_t* pkt, size_t len) {
     int16_t tmp[kMaxOpusFrameSmpl * 2];
     int decoded = opus_decode(m_dec, pkt, static_cast<opus_int32>(len), tmp,
                               static_cast<int>(kMaxOpusFrameSmpl), 0);
-    if (decoded <= 0) return false;
+    if (decoded <= 0 || static_cast<size_t>(decoded) > kMaxOpusFrameSmpl) return false;
 
     int startFrame = 0;
     if (m_preSkipRemaining > 0) {
