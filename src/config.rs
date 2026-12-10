@@ -108,10 +108,26 @@ impl AppConfig {
     /// Load from disk if present; tolerate missing/corrupt files and
     /// invalid individual fields (fall back to defaults field-by-field).
     pub fn load(&mut self) -> &mut Self {
-        let raw = match fs::read_to_string(self.config_path()) {
-            Ok(r) => r,
-            Err(_) => return self,
-        };
+        // Capped read from an open handle: a growing/huge file cannot
+        // exhaust memory before parsing. Missing file = first run.
+        let mut raw = String::new();
+        match fs::File::open(self.config_path()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return self,
+            Err(_) => {
+                self.backup_corrupt_config();
+                return self;
+            }
+            Ok(mut f) => {
+                use std::io::Read as _;
+                const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+                if std::io::Read::by_ref(&mut f).take(MAX_CONFIG_BYTES + 1).read_to_string(&mut raw).is_err()
+                    || raw.len() as u64 > MAX_CONFIG_BYTES
+                {
+                    self.backup_corrupt_config();
+                    return self;
+                }
+            }
+        }
         let data: serde_json::Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(_) => {

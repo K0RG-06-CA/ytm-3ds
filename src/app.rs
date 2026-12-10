@@ -120,7 +120,7 @@ impl CompanionApp {
             None,
         );
         // Placeholder until async detection returns (never block first frame).
-        let lan_ip = if crate::network::is_valid_ipv4(&config.lan_ip) {
+        let lan_ip = if crate::network::is_private_lan_ipv4(&config.lan_ip) {
             config.lan_ip.clone()
         } else {
             "127.0.0.1".to_string()
@@ -786,7 +786,7 @@ impl CompanionApp {
         } else {
             egui::Rounding::same(2.0)
         };
-        let icon_img = egui::Image::new(theme::icon_image(icon))
+        let icon_img = egui::Image::new(theme::icon_image_for(icon, p.is_dark))
             .fit_to_exact_size(egui::Vec2::splat(18.0));
         let icon_img = if p.is_dark {
             // Dull the glossy Vista icon artwork for Metro.
@@ -849,18 +849,21 @@ impl CompanionApp {
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("Port");
-                    let port_resp = ui.add_sized(
-                        [90.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.port_input),
-                    );
-                    if port_resp.lost_focus() {
-                        self.apply_port_input();
-                    }
-                    ui.label(
-                        egui::RichText::new("Default 8787 (LAN only)")
-                            .color(p.muted_text)
-                            .small(),
-                    );
+                    ui.vertical(|ui| {
+                        let port_resp = ui.add_sized(
+                            [90.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.port_input),
+                        );
+                        if port_resp.lost_focus() {
+                            self.apply_port_input();
+                        }
+                        ui.label(
+                            egui::RichText::new("Default 8787 (LAN only)")
+                                .color(p.muted_text)
+                                .small(),
+                        );
+                    });
+                    ui.label("");
                     ui.end_row();
 
                     ui.label("LAN IPv4");
@@ -869,13 +872,14 @@ impl CompanionApp {
                         egui::TextEdit::singleline(&mut self.lan_ip),
                     );
                     if lan_resp.lost_focus() {
-                        if crate::network::is_valid_ipv4(&self.lan_ip) {
+                        if crate::network::is_private_lan_ipv4(&self.lan_ip) {
                             self.config.lan_ip = self.lan_ip.clone();
                             self.status_is_error = false;
                             self.save_config();
                         } else {
                             self.status_is_error = true;
-                            self.status = "LAN IPv4 must be a valid IPv4 address.".into();
+                            self.status =
+                                "LAN IPv4 must be a private LAN address.".into();
                             self.lan_ip = if self.config.lan_ip.is_empty() {
                                 "127.0.0.1".to_string()
                             } else {
@@ -926,7 +930,9 @@ impl CompanionApp {
                                     .monospace(),
                             );
                         });
-                    ui.horizontal(|ui| {
+                    ui.with_layout(
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
                         let toggle_txt = if self.show_token { "Hide" } else { "Show" };
                         if ui.button(toggle_txt).clicked() {
                             self.show_token = !self.show_token;
@@ -1000,8 +1006,10 @@ impl CompanionApp {
                 .rounding(theme::inner_rounding(p))
                 .inner_margin(egui::Margin::same(8.0))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("proxy_log_scroll")
+                        .auto_shrink([false, false])
                         .min_scrolled_height(140.0)
                         .max_height(200.0)
                         .stick_to_bottom(true)
@@ -1047,50 +1055,56 @@ impl CompanionApp {
                 .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     ui.label("3DS IP address");
-                    if ui
-                        .add_sized(
-                            [180.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.three_ds_ip_draft)
-                                .hint_text("192.168.1.42"),
-                        )
-                        .lost_focus()
-                    {
-                        if crate::network::is_valid_ipv4(&self.three_ds_ip_draft) {
-                            self.config.last_3ds_ip = self.three_ds_ip_draft.clone();
-                            self.status_is_error = false;
-                            self.save_config();
-                        } else {
-                            self.status_is_error = true;
-                            self.status = "3DS IP must be a valid IPv4 address.".into();
-                            self.three_ds_ip_draft = self.config.last_3ds_ip.clone();
+                    ui.vertical(|ui| {
+                        if ui
+                            .add_sized(
+                                [180.0, 24.0],
+                                egui::TextEdit::singleline(&mut self.three_ds_ip_draft)
+                                    .hint_text("192.168.1.42"),
+                            )
+                            .lost_focus()
+                        {
+                            if crate::network::is_valid_ipv4(&self.three_ds_ip_draft) {
+                                self.config.last_3ds_ip = self.three_ds_ip_draft.clone();
+                                self.status_is_error = false;
+                                self.save_config();
+                            } else {
+                                self.status_is_error = true;
+                                self.status = "3DS IP must be a valid IPv4 address.".into();
+                                self.three_ds_ip_draft = self.config.last_3ds_ip.clone();
+                            }
                         }
-                    }
-                    ui.label(
-                        egui::RichText::new("Shown on the 3DS screen")
-                            .color(p.muted_text)
-                            .small(),
-                    );
+                        ui.label(
+                            egui::RichText::new("Shown on the 3DS screen")
+                                .color(p.muted_text)
+                                .small(),
+                        );
+                    });
+                    ui.label("");
                     ui.end_row();
 
                     ui.label("6-digit PIN");
-                    let pin_resp = ui.add_sized(
-                        [120.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.pin)
-                            .password(true)
-                            .hint_text("123456"),
-                    );
-                    if pin_resp.lost_focus()
-                        && !self.pin.is_empty()
-                        && !crate::connect3ds::is_valid_pin(&self.pin)
-                    {
-                        self.status_is_error = true;
-                        self.status = "PIN must be exactly 6 digits.".into();
-                    }
-                    ui.label(
-                        egui::RichText::new("Single-use PIN on 3DS")
-                            .color(p.muted_text)
-                            .small(),
-                    );
+                    ui.vertical(|ui| {
+                        let pin_resp = ui.add_sized(
+                            [120.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.pin)
+                                .password(true)
+                                .hint_text("123456"),
+                        );
+                        if pin_resp.lost_focus()
+                            && !self.pin.is_empty()
+                            && !crate::connect3ds::is_valid_pin(&self.pin)
+                        {
+                            self.status_is_error = true;
+                            self.status = "PIN must be exactly 6 digits.".into();
+                        }
+                        ui.label(
+                            egui::RichText::new("Single-use PIN on 3DS")
+                                .color(p.muted_text)
+                                .small(),
+                        );
+                    });
+                    ui.label("");
                     ui.end_row();
 
                     ui.label("Cookie source");
@@ -1123,7 +1137,8 @@ impl CompanionApp {
                             [300.0, 24.0],
                             egui::TextEdit::singleline(&mut self.cookies_txt_path)
                                 .hint_text("C:\\Users\\you\\Desktop\\cookies.txt"),
-                        );
+                        )
+                        .on_hover_text(self.cookies_txt_path.clone());
                         ui.label("");
                         ui.end_row();
                     }
@@ -1226,7 +1241,8 @@ impl CompanionApp {
                         [380.0, 24.0],
                         egui::TextEdit::singleline(&mut self.download_url)
                             .hint_text("https://music.youtube.com/playlist?list=..."),
-                    );
+                    )
+                    .on_hover_text(self.download_url.clone());
                     if theme::accent_button_enabled(
                         ui,
                         p,
@@ -1260,14 +1276,22 @@ impl CompanionApp {
                     ui.end_row();
 
                     ui.label("Save to folder");
-                    if ui
-                        .add_sized(
-                            [380.0, 24.0],
-                            egui::TextEdit::singleline(&mut self.config.download_folder)
+                    let folder_resp = ui.add_enabled_ui(
+                        !(self.busy_scan || self.busy_download),
+                        |ui| {
+                            ui.add_sized(
+                                [380.0, 24.0],
+                                egui::TextEdit::singleline(
+                                    &mut self.config.download_folder,
+                                )
                                 .hint_text("D:\\music (3DS SD card)"),
-                        )
-                        .lost_focus()
-                    {
+                            )
+                        },
+                    );
+                    let folder_resp = folder_resp.inner;
+                    let folder_lost_focus = folder_resp.lost_focus();
+                    folder_resp.on_hover_text(self.config.download_folder.clone());
+                    if folder_lost_focus {
                         self.save_config();
                     }
                     if ui
@@ -1303,8 +1327,10 @@ impl CompanionApp {
                 .rounding(theme::inner_rounding(p))
                 .inner_margin(egui::Margin::same(6.0))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
                         .id_salt("track_list_scroll")
+                        .auto_shrink([false, false])
                         .min_scrolled_height(150.0)
                         .max_height(210.0)
                         .show(ui, |ui| {
@@ -1318,11 +1344,10 @@ impl CompanionApp {
                             } else {
                                 let tracks_len = self.tracks.len();
                                 for i in 0..tracks_len {
-                                    let name = self
-                                        .track_names
-                                        .get(i)
-                                        .cloned()
-                                        .unwrap_or_default();
+                                    let name = format!(
+                                        "  {}",
+                                        self.track_names.get(i).cloned().unwrap_or_default()
+                                    );
                                     let label = if i == self.selected_track {
                                         egui::RichText::new(name)
                                             .color(egui::Color32::WHITE)
@@ -1376,22 +1401,34 @@ impl CompanionApp {
                 }
 
                 let pause_btn = egui::Button::image_and_text(
-                    egui::Image::new(theme::icon_image("pause"))
+                    egui::Image::new(theme::icon_image_for("pause", p.is_dark))
                         .fit_to_exact_size(egui::Vec2::splat(18.0)),
                     "Pause",
                 );
-                if ui.add(pause_btn).clicked() {
+                if ui
+                    .add_enabled(
+                        self.player.state == crate::player::PlaybackState::Playing,
+                        pause_btn,
+                    )
+                    .clicked()
+                {
                     self.player.pause();
                     self.status_is_error = false;
                     self.status = "Paused.".into();
                 }
 
                 let stop_btn = egui::Button::image_and_text(
-                    egui::Image::new(theme::icon_image("stop"))
+                    egui::Image::new(theme::icon_image_for("stop", p.is_dark))
                         .fit_to_exact_size(egui::Vec2::splat(18.0)),
                     "Stop",
                 );
-                if ui.add(stop_btn).clicked() {
+                if ui
+                    .add_enabled(
+                        self.player.state != crate::player::PlaybackState::Stopped,
+                        stop_btn,
+                    )
+                    .clicked()
+                {
                     self.player.stop();
                     self.status_is_error = false;
                     self.status = "Stopped.".into();

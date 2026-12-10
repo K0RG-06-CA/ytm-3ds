@@ -14,7 +14,7 @@ pub const FONT_SIZE_BODY: f32 = 14.0;
 pub const FONT_SIZE_TITLE: f32 = 21.0;
 pub const HEADER_HEIGHT: f32 = 74.0;
 pub const SPACING_ITEM: f32 = 8.0;
-pub const WINDOW_DEFAULT_SIZE: [f32; 2] = [980.0, 650.0];
+pub const WINDOW_DEFAULT_SIZE: [f32; 2] = [980.0, 560.0];
 pub const WINDOW_MIN_SIZE: [f32; 2] = [740.0, 500.0];
 
 // Embedded PNG artwork so the standalone Windows .exe needs no external files.
@@ -24,7 +24,8 @@ pub const APP_ICON_IMAGE: ImageSource<'static> =
     egui::include_image!("../assets/icons/app_icon.png");
 const APP_ICON_PNG_BYTES: &[u8] = include_bytes!("../assets/icons/app_icon.png");
 
-/// Return an embedded `egui::ImageSource` for one of [`ICON_NAMES`].
+/// Return an embedded `egui::ImageSource` for one of [`ICON_NAMES`]
+/// (glossy Frutiger Aero artwork for Vista).
 pub fn icon_image(name: &str) -> ImageSource<'static> {
     match name {
         "proxy" => egui::include_image!("../assets/icons/proxy.png"),
@@ -34,6 +35,23 @@ pub fn icon_image(name: &str) -> ImageSource<'static> {
         "play" => egui::include_image!("../assets/icons/play.png"),
         "pause" => egui::include_image!("../assets/icons/pause.png"),
         "stop" => egui::include_image!("../assets/icons/stop.png"),
+        _ => APP_ICON_IMAGE,
+    }
+}
+
+/// Theme-aware icon: flat monochrome set for dark (Metro), glossy else.
+pub fn icon_image_for(name: &str, dark: bool) -> ImageSource<'static> {
+    if !dark {
+        return icon_image(name);
+    }
+    match name {
+        "proxy" => egui::include_image!("../assets/icons/flat/proxy.png"),
+        "connect" => egui::include_image!("../assets/icons/flat/connect.png"),
+        "sync" => egui::include_image!("../assets/icons/flat/sync.png"),
+        "download" => egui::include_image!("../assets/icons/flat/download.png"),
+        "play" => egui::include_image!("../assets/icons/flat/play.png"),
+        "pause" => egui::include_image!("../assets/icons/flat/pause.png"),
+        "stop" => egui::include_image!("../assets/icons/flat/stop.png"),
         _ => APP_ICON_IMAGE,
     }
 }
@@ -108,8 +126,8 @@ pub const METRO: ThemePalette = ThemePalette {
     card_background: Color32::from_rgb(34, 34, 34),
     input_background: Color32::from_rgb(44, 44, 44),
     log_background: Color32::from_rgb(18, 18, 18),
-    primary: Color32::from_rgb(27, 161, 226),
-    primary_hover: Color32::from_rgb(21, 138, 196),
+    primary: Color32::from_rgb(56, 178, 242),
+    primary_hover: Color32::from_rgb(40, 150, 215),
     accent: Color32::from_rgb(27, 161, 226),
     text: Color32::from_rgb(242, 242, 242),
     muted_text: Color32::from_rgb(188, 188, 188),
@@ -167,7 +185,8 @@ pub fn apply_visuals(ctx: &egui::Context, theme_name: &str) -> &'static ThemePal
         // Slider groove + inactive controls must separate from dark cards.
         Color32::from_rgb(64, 64, 64)
     } else {
-        p.tab_inactive_bg
+        // Vista slider groove must separate from near-white cards.
+        Color32::from_rgb(178, 205, 232)
     };
     visuals.widgets.inactive.weak_bg_fill = p.tab_inactive_bg;
     visuals.window_rounding = rounding;
@@ -249,7 +268,7 @@ pub fn accent_button_enabled(
 ) -> egui::Response {
     let mut btn = match icon_name {
         Some(name) => egui::Button::image_and_text(
-            Image::new(icon_image(name)).fit_to_exact_size(Vec2::splat(18.0)),
+            Image::new(icon_image_for(name, p.is_dark)).fit_to_exact_size(Vec2::splat(18.0)),
             egui::RichText::new(label).color(Color32::WHITE).strong(),
         ),
         None => egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).strong()),
@@ -330,25 +349,20 @@ pub fn show_header_banner(ui: &mut egui::Ui, p: &ThemePalette) -> bool {
     let (title_color, sub_color) = if is_vista {
         (
             Color32::from_rgb(8, 32, 56),
-            Color32::from_rgb(20, 58, 96),
+            Color32::from_rgb(8, 32, 56),
         )
     } else {
         (p.header_fg, p.header_sub_fg)
     };
     if is_vista {
+        // Light halo only behind the large title; the small subtitle
+        // stays plain dark text for maximum contrast at 12.5px.
         painter.text(
             title_pos + Vec2::new(1.0, 1.5),
             egui::Align2::LEFT_TOP,
             "YTM-3DS Companion",
             FontId::proportional(FONT_SIZE_TITLE),
             Color32::from_rgba_unmultiplied(255, 255, 255, 170),
-        );
-        painter.text(
-            Pos2::new(text_x, rect.min.y + 44.0) + Vec2::new(1.0, 1.0),
-            egui::Align2::LEFT_TOP,
-            "Stream Proxy · Connect 3DS · Offline SD Sync & Player",
-            FontId::proportional(12.5),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
         );
     }
     painter.text(

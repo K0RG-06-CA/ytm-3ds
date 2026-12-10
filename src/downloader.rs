@@ -100,6 +100,20 @@ pub fn sanitize_filename_capped(title: &str, max_chars: usize) -> String {
             cleaned = "track".to_string();
         }
     }
+    // Windows reserved device names (CON, NUL, COM1, ...) cannot be files.
+    {
+        let upper = cleaned.to_ascii_uppercase();
+        let reserved = matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$"
+        ) || (upper.len() == 4
+            && ((upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0'));
+        if reserved {
+            cleaned = format!("_{cleaned}");
+        }
+    }
     format!("{cleaned}{ext_part}")
 }
 
@@ -228,13 +242,40 @@ pub fn download_tracks(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let staging = folder.join(format!(
-        ".ytm-staging-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&staging).map_err(|e| {
-        DownloadError(format!("could not create staging dir {}: {e}", staging.display()))
+    // Exclusive create (never follow a pre-planted symlink at a guessed path).
+    let mut staging: Option<PathBuf> = None;
+    for attempt in 0..4u128 {
+        let candidate = folder.join(format!(
+            ".ytm-staging-{}-{stamp}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(DownloadError(format!(
+                    "could not create staging dir {}: {e}",
+                    candidate.display()
+                )))
+            }
+        }
+    }
+    let staging = staging.ok_or_else(|| {
+        DownloadError("could not create a fresh staging directory".into())
     })?;
+    if staging
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir(&staging);
+        return Err(DownloadError(
+            "staging path is a symlink; refusing to use it".into(),
+        ));
+    }
 
     let template = staging
         .join("%(title)s.%(ext)s")
@@ -242,12 +283,14 @@ pub fn download_tracks(
         .to_string();
     let max_filesize = max_filesize_arg();
     let mut cmd = Command::new("yt-dlp");
+    cmd.current_dir(&staging);
     cmd.args([
         "-f",
         YTDLP_FORMAT,
         "-o",
         &template,
         "--restrict-filenames",
+        "--ignore-config",
         "--max-filesize",
         &max_filesize,
     ]);

@@ -154,9 +154,24 @@ pub fn load_cookies_txt(path: &Path) -> Result<String, CookieError> {
             )));
         }
     }
-    let text = std::fs::read_to_string(path).map_err(|e| {
+    // Read through a capped handle (metadata alone can be raced).
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).map_err(|e| {
         CookieError(format!("could not read cookies file {}: {e}", path.display()))
     })?;
+    let mut text = String::new();
+    f.by_ref()
+        .take(MAX_COOKIES_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| {
+            CookieError(format!("could not read cookies file {}: {e}", path.display()))
+        })?;
+    if text.len() as u64 > MAX_COOKIES_FILE_BYTES {
+        return Err(CookieError(format!(
+            "cookies file too large: {}",
+            path.display()
+        )));
+    }
     Ok(build_cookie_header(&parse_cookies_txt(&text)))
 }
 
@@ -220,6 +235,8 @@ pub fn browser_cookie_header(source: &str) -> Result<String, CookieError> {
         "https://music.youtube.com/".into(),
     ];
     let mut cmd = Command::new("yt-dlp");
+    cmd.current_dir(&tmp_dir);
+    cmd.arg("--ignore-config");
     cmd.args(argv);
     let result = run_with_timeout(&mut cmd, std::time::Duration::from_secs(60), None);
     match result {

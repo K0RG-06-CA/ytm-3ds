@@ -166,6 +166,11 @@ impl PreviewPlayer {
             Err(e) => {
                 self._stream = None;
                 self.handle = None;
+                if let Some(old) = self.sink.take() {
+                    old.stop();
+                }
+                self.current_path = None;
+                self.state = PlaybackState::Stopped;
                 let msg = format!("audio device unavailable: {e}");
                 self.backend_error = Some(msg.clone());
                 return Err(PlayerError(msg));
