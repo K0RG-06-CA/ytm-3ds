@@ -31,7 +31,7 @@ APP_ICON        := $(TOPDIR)/gfx/icon.png
 ARCH            := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
 
 CFLAGS          := -Wall -Wextra -Wformat=2 -Wformat-security -Werror=format-security \
-                   -O2 -DNDEBUG -D_GLIBCXX_ASSERTIONS -mword-relocations \
+                   -O2 -DNDEBUG -D_GLIBCXX_ASSERTIONS -D_FORTIFY_SOURCE=2 -fstack-protector-strong -mword-relocations \
                    -ffunction-sections -fdata-sections \
                    $(ARCH)
 

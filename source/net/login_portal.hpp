@@ -32,6 +32,7 @@ public:
 
     std::string url() const { return m_url; }
     std::string pin() const { return m_pin; }
+    double secondsRemaining() const; // 0 when not running / expired
     std::string submittedProxyUrl() const { return m_submittedProxyUrl; }
     std::string submittedProxyToken() const { return m_submittedProxyToken; }
     bool hasSubmittedProxy() const { return m_hasSubmittedProxy; }

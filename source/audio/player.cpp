@@ -23,6 +23,15 @@ constexpr int    kMinSampleRate   = 8000;
 constexpr int    kMaxSampleRate   = 96000;
 constexpr int    kMaxOpusHoles    = 16;
 
+// Bounded join: 20 x 250ms = 5s. On failure the caller keeps ownership of
+// the thread handle and must not free buffers/NDSP state it may still use.
+bool joinThreadBounded(Thread t) {
+    for (int i = 0; i < 20; ++i) {
+        if (R_SUCCEEDED(threadJoin(t, 250ULL * 1000ULL * 1000ULL))) return true;
+    }
+    return false;
+}
+
 struct WavDecoder {
     FILE* fp = nullptr;
     int sampleRate = 44100;
@@ -172,18 +181,25 @@ AudioPlayer::AudioPlayer() {
 
 AudioPlayer::~AudioPlayer() {
     shutdown();
+    // Last resort: never destroy this object while its decode thread may
+    // still dereference it. Normal paths join with a bound first.
+    if (m_thread) {
+        threadJoin(m_thread, U64_MAX);
+        threadFree(m_thread);
+        m_thread = nullptr;
+    }
 }
 
 bool AudioPlayer::init() {
     LightLock_Lock(&m_apiLock);
-    if (m_initialized) {
-        bool ok = m_ndspReady && m_pcmBuf[0] && m_pcmBuf[1] && m_pcmBuf[2];
+    if (m_initialized.load()) {
+        bool ok = m_ndspReady.load() && m_pcmBuf[0] && m_pcmBuf[1] && m_pcmBuf[2];
         LightLock_Unlock(&m_apiLock);
         return ok;
     }
 
     if (mpg123_init() == MPG123_OK) {
-        m_mpg123Ready = true;
+        m_mpg123Ready.store(true);
     }
 
     for (int i = 0; i < kNumBuffers; ++i) {
@@ -193,7 +209,7 @@ bool AudioPlayer::init() {
                 linearFree(m_pcmBuf[j]);
                 m_pcmBuf[j] = nullptr;
             }
-            if (m_mpg123Ready) { mpg123_exit(); m_mpg123Ready = false; }
+            if (m_mpg123Ready.load()) { mpg123_exit(); m_mpg123Ready.store(false); }
             LightLock_Unlock(&m_apiLock);
             return false;
         }
@@ -207,12 +223,12 @@ bool AudioPlayer::init() {
             linearFree(m_pcmBuf[i]);
             m_pcmBuf[i] = nullptr;
         }
-        if (m_mpg123Ready) { mpg123_exit(); m_mpg123Ready = false; }
+        if (m_mpg123Ready.load()) { mpg123_exit(); m_mpg123Ready.store(false); }
         LightLock_Unlock(&m_apiLock);
         return false;
     }
 
-    m_ndspReady = true;
+    m_ndspReady.store(true);
     LightLock_Lock(&m_ndspLock);
     ndspSetOutputMode(NDSP_OUTPUT_STEREO);
     ndspChnReset(0);
@@ -222,39 +238,92 @@ bool AudioPlayer::init() {
     ndspChnSetMix(0, mix);
     LightLock_Unlock(&m_ndspLock);
 
-    m_initialized = true;
+    m_initialized.store(true);
     LightLock_Unlock(&m_apiLock);
     return true;
 }
 
 void AudioPlayer::shutdown() {
     LightLock_Lock(&m_apiLock);
-    stopLocked();
+    requestStopLocked();
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        if (!joinThreadBounded(oldThread)) {
+            // Thread may still use buffers/NDSP: abandon teardown of this
+            // player entirely rather than freeing under a live thread.
+            LightLock_Lock(&m_apiLock);
+            m_thread = oldThread;
+            LightLock_Unlock(&m_apiLock);
+            return;
+        }
+        threadFree(oldThread);
+    }
+    LightLock_Lock(&m_apiLock);
+    finishStopLocked();
     for (int i = 0; i < kNumBuffers; ++i) {
         if (m_pcmBuf[i]) {
             linearFree(m_pcmBuf[i]);
             m_pcmBuf[i] = nullptr;
         }
     }
-    if (m_ndspReady) {
+    if (m_ndspReady.load()) {
         ndspExit();
-        m_ndspReady = false;
+        m_ndspReady.store(false);
     }
-    if (m_mpg123Ready) {
+    if (m_mpg123Ready.load()) {
         mpg123_exit();
-        m_mpg123Ready = false;
+        m_mpg123Ready.store(false);
     }
-    m_initialized = false;
+    m_initialized.store(false);
     LightLock_Unlock(&m_apiLock);
 }
 
 bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
     LightLock_Lock(&m_apiLock);
-    if (!m_initialized || !m_ndspReady || !m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
+    if (!m_initialized.load() || !m_ndspReady.load() || !m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
         LightLock_Unlock(&m_apiLock);
         return false;
     }
-    stopLocked();
+    // Request stop without holding m_apiLock across threadJoin: the audio
+    // thread only needs atomics and m_ndspLock, so other API calls stay live
+    // while the old decoder winds down. Only the main thread calls playFile.
+    m_stopRequested.store(true);
+    m_paused.store(false);
+    if (m_ndspReady.load()) {
+        LightLock_Lock(&m_ndspLock);
+        ndspChnSetPaused(0, false);
+        LightLock_Unlock(&m_ndspLock);
+    }
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        if (!joinThreadBounded(oldThread)) {
+            LightLock_Lock(&m_apiLock);
+            m_thread = oldThread;
+            LightLock_Unlock(&m_apiLock);
+            return false;
+        }
+        threadFree(oldThread);
+        if (m_ndspReady.load()) {
+            LightLock_Lock(&m_ndspLock);
+            ndspChnWaveBufClear(0);
+            LightLock_Unlock(&m_ndspLock);
+        }
+    }
+    LightLock_Lock(&m_apiLock);
+    if (!m_initialized.load() || !m_ndspReady.load() || !m_pcmBuf[0] || !m_pcmBuf[1] || !m_pcmBuf[2]) {
+        LightLock_Unlock(&m_apiLock);
+        return false;
+    }
+    m_running.store(false);
+    m_playing.store(false);
+    m_playedSamples.store(0);
+    LightLock_Lock(&m_visLock);
+    m_visLevels.fill(0.0f);
+    LightLock_Unlock(&m_visLock);
 
     m_currentPath = path;
     m_currentFormat = (format == AudioFormat::Unknown) ? SdLibrary::detectFormat(path) : format;
@@ -290,24 +359,36 @@ bool AudioPlayer::playFile(const std::string& path, AudioFormat format) {
 
 void AudioPlayer::stop() {
     LightLock_Lock(&m_apiLock);
-    stopLocked();
+    requestStopLocked();
+    Thread oldThread = m_thread;
+    m_thread = nullptr;
+    LightLock_Unlock(&m_apiLock);
+    if (oldThread) {
+        if (!joinThreadBounded(oldThread)) {
+            LightLock_Lock(&m_apiLock);
+            m_thread = oldThread;
+            LightLock_Unlock(&m_apiLock);
+            return;
+        }
+        threadFree(oldThread);
+    }
+    LightLock_Lock(&m_apiLock);
+    finishStopLocked();
     LightLock_Unlock(&m_apiLock);
 }
 
-void AudioPlayer::stopLocked() {
+void AudioPlayer::requestStopLocked() {
     m_stopRequested.store(true);
     m_paused.store(false);
-    if (m_ndspReady) {
+    if (m_ndspReady.load()) {
         LightLock_Lock(&m_ndspLock);
         ndspChnSetPaused(0, false);
         LightLock_Unlock(&m_ndspLock);
     }
-    if (m_thread) {
-        threadJoin(m_thread, U64_MAX);
-        threadFree(m_thread);
-        m_thread = nullptr;
-    }
-    if (m_ndspReady) {
+}
+
+void AudioPlayer::finishStopLocked() {
+    if (m_ndspReady.load()) {
         LightLock_Lock(&m_ndspLock);
         ndspChnWaveBufClear(0);
         LightLock_Unlock(&m_ndspLock);
@@ -323,7 +404,7 @@ void AudioPlayer::stopLocked() {
 void AudioPlayer::setPaused(bool paused) {
     if (!m_playing.load()) return;
     m_paused.store(paused);
-    if (m_ndspReady) {
+    if (m_ndspReady.load()) {
         LightLock_Lock(&m_ndspLock);
         ndspChnSetPaused(0, paused);
         LightLock_Unlock(&m_ndspLock);
@@ -337,7 +418,15 @@ void AudioPlayer::togglePause() {
 void AudioPlayer::seekRelative(double deltaSec) {
     if (!m_playing.load() || !std::isfinite(deltaSec)) return;
     double clamped = std::max(-3600.0, std::min(3600.0, deltaSec));
-    m_seekDeltaSec.fetch_add(static_cast<int>(clamped));
+    int add = static_cast<int>(clamped);
+    // Saturating accumulate: repeated seeks cannot overflow the int.
+    int cur = m_seekDeltaSec.load();
+    while (true) {
+        int next = cur + add;
+        if (next > 3600) next = 3600;
+        if (next < -3600) next = -3600;
+        if (m_seekDeltaSec.compare_exchange_weak(cur, next)) break;
+    }
 }
 
 double AudioPlayer::getPositionSec() const {
@@ -430,12 +519,15 @@ void AudioPlayer::decodeLoop() {
     int64_t totalFrames = 0;
     bool opened = false;
 
-    if (m_currentFormat == AudioFormat::Mp3 && m_mpg123Ready) {
+    if (m_currentFormat == AudioFormat::Mp3 && m_mpg123Ready.load()) {
         int err = 0;
         mh = mpg123_new(nullptr, &err);
+        if (mh && mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_FORCE_STEREO, 0.0) != MPG123_OK) {
+            mpg123_delete(mh);
+            mh = nullptr;
+        }
         if (mh) {
             // Force stereo S16 output BEFORE opening so format negotiation is guaranteed
-            mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_FORCE_STEREO, 0.0);
             mpg123_format_none(mh);
             static constexpr long kRates[] = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000};
             for (long r : kRates) {
@@ -575,8 +667,8 @@ void AudioPlayer::decodeLoop() {
             }
             framesDecoded = doneBytes / (2 * sizeof(int16_t));
         } else if (of) {
-            int r = op_read_stereo(of, m_pcmBuf[curBuf], static_cast<int>(kBufferSamples));
-            if (r > 0) {
+            int r = op_read_stereo(of, m_pcmBuf[curBuf], static_cast<int>(kBufferFrames));
+            if (r > 0 && static_cast<size_t>(r) <= kBufferFrames) {
                 framesDecoded = static_cast<size_t>(r);
                 consecutiveHoles = 0;
             } else if (r == OP_HOLE && ++consecutiveHoles <= kMaxOpusHoles) {
@@ -594,7 +686,15 @@ void AudioPlayer::decodeLoop() {
 
         if (framesDecoded > 0) {
             updateVisualizer(m_pcmBuf[curBuf], framesDecoded);
-            m_playedSamples.fetch_add(static_cast<int64_t>(framesDecoded));
+            {
+                int64_t curPlayed = m_playedSamples.load();
+                int64_t addPlayed = static_cast<int64_t>(framesDecoded);
+                if (curPlayed <= INT64_MAX - addPlayed) {
+                    m_playedSamples.fetch_add(addPlayed);
+                } else {
+                    m_playedSamples.store(INT64_MAX);
+                }
+            }
 
             memset(&m_waveBuf[curBuf], 0, sizeof(ndspWaveBuf));
             m_waveBuf[curBuf].data_vaddr = m_pcmBuf[curBuf];

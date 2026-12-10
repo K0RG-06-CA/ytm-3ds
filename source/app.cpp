@@ -57,27 +57,28 @@ bool App::init() {
         shutdown();
         return false;
     }
-    m_player.init();
-    m_netWorker.start();
-
-    // Scan local SD card music library (fast header-only probe)
-    m_sdTracks = SdLibrary::scanLocalTracks();
-    if (!m_sdTracks.empty()) {
-        m_queue = m_sdTracks;
-        m_activeTab = PivotTab::SdCard;
-        m_statusBanner = "Loaded " + std::to_string(m_sdTracks.size()) + " SD tracks" +
-                         (signedIn ? " • Google signed in" : "");
+    if (!m_player.init()) {
+        m_statusBanner = "Audio player failed to start";
         m_statusTimerFrames = 180;
-    } else if (signedIn) {
+    }
+    if (!m_netWorker.start()) {
+        m_statusBanner = "Network worker failed to start";
+        m_statusTimerFrames = 180;
+    }
+
+    // SD scan runs on the worker thread (R4): run() must reach aptMainLoop()
+    // fast so the HOME button stays responsive. Result switches to the SD
+    // tab when the scan lands, unless the user navigates first.
+    if (signedIn) {
         m_activeTab = PivotTab::Library;
         m_statusBanner = "Google account loaded";
         m_statusTimerFrames = 180;
     } else {
         m_activeTab = PivotTab::Search;
     }
+    m_sdScanInitialPending = (enqueueSdScan() != 0);
 
     updateSystemStatus();
-    refreshCacheSizeLabel();
     if (m_activeTab == PivotTab::Library && signedIn && !m_settings.offlineOnly && m_wifiConnected) {
         loadLibraryPlaylists();
     }
@@ -89,26 +90,30 @@ void App::shutdown() {
     if (!m_initialized && !m_gfxReady) return;
     m_initialized = false;
 
-    m_loginPortal.stop();
-    m_netWorker.stop();
-
-    setBacklightsOff(false);
-    if (m_sleepDisabled) {
-        aptSetSleepAllowed(true);
-        m_sleepDisabled = false;
-    }
-
+    // Unhook first so no APT callback can fire into half-stopped subsystems.
     if (m_aptHookRegistered) {
         aptUnhook(&m_aptHookCookie);
         m_aptHookRegistered = false;
     }
 
-    SdLibrary::saveSettings(m_settings);
+    m_loginPortal.stop();
+    m_netWorker.stop();
+
+    setBacklightsOff(false);
+
     m_player.shutdown();
+    if (m_sleepDisabled) {
+        aptSetSleepAllowed(true);
+        m_sleepDisabled = false;
+    }
+    SdLibrary::saveSettings(m_settings);
     m_coverArt.clear();
     if (m_rendererReady) {
         m_renderer.shutdown();
         m_rendererReady = false;
+    }
+    if (m_netWorker.isStarted()) {
+        m_netWorker.stop(); // retry join before HTTP/socket teardown
     }
     HttpClient::shutdown();
     YtmAuth::clear();
@@ -130,24 +135,33 @@ void App::shutdown() {
 void App::aptHookCallback(APT_HookType hook, void* param) {
     auto* self = static_cast<App*>(param);
     if (!self) return;
+    // Hook thread only records intent. All IPC and stops run on the main
+    // loop in processAptSuspend(), never from this callback context.
     if (hook == APTHOOK_ONSUSPEND || hook == APTHOOK_ONEXIT) {
-        self->m_netWorker.cancelAll();
-        self->m_loginPortal.stop();
-        if (self->m_player.isPlaying() && !self->m_player.isPaused()) {
-            self->m_player.setPaused(true);
-        }
-        if (self->m_backlightsOff) {
-            self->setBacklightsOff(false);
-        }
-        self->m_manualScreenOff = false;
-        if (self->m_sleepDisabled) {
-            aptSetSleepAllowed(true);
-            self->m_sleepDisabled = false;
-        }
+        self->m_aptSuspendPending.store(true);
     } else if (hook == APTHOOK_ONRESTORE) {
-        if (self->m_backlightsOff) {
-            self->setBacklightsOff(false);
+        self->m_aptRestorePending.store(true);
+    }
+}
+
+void App::processAptSuspend() {
+    if (m_aptSuspendPending.exchange(false)) {
+        // Silence audio first; network/portal stops may take longer.
+        if (m_player.isPlaying() && !m_player.isPaused()) {
+            m_player.setPaused(true);
         }
+        m_netWorker.cancelAll();
+        m_lyricsFetchedOnline = false;
+        m_loginPortal.stop();
+        // Backlights stay as-is during suspend; ONRESTORE powers them on.
+        m_manualScreenOff = false;
+        if (m_sleepDisabled) {
+            aptSetSleepAllowed(true);
+            m_sleepDisabled = false;
+        }
+    }
+    if (m_aptRestorePending.exchange(false) && m_backlightsOff) {
+        setBacklightsOff(false);
     }
 }
 
@@ -298,6 +312,7 @@ void App::pollWorkerResults() {
             case NetJobType::StreamTrack:
                 if (res.seq != m_activeStreamSeq) break; // User already picked another track
                 if (res.cancelled) {
+                    m_activeStreamSeq = 0;
                     m_statusBanner = "Buffering cancelled";
                     m_statusTimerFrames = 120;
                     break;
@@ -320,7 +335,7 @@ void App::pollWorkerResults() {
                 if (res.cancelled) {
                     m_statusBanner = "Download cancelled";
                 } else if (res.ok) {
-                    m_sdTracks = SdLibrary::scanLocalTracks();
+                    enqueueSdScan();
                     m_statusBanner = "Saved to SD card for offline play!";
                 } else {
                     m_statusBanner = "Download failed: " + res.error;
@@ -329,7 +344,7 @@ void App::pollWorkerResults() {
                 break;
 
             case NetJobType::DownloadPlaylist:
-                m_sdTracks = SdLibrary::scanLocalTracks();
+                enqueueSdScan();
                 if (res.cancelled) {
                     m_statusBanner = "Cancelled after " + std::to_string(res.savedCount) + " tracks";
                 } else if (!res.error.empty()) {
@@ -344,14 +359,62 @@ void App::pollWorkerResults() {
             case NetJobType::FetchCover:
                 if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
                     m_cacheDirty = true;
-                    m_coverArt.loadFromJpegFile(res.coverPath);
+                    if (!res.imageRgb.empty()) {
+                        m_coverArt.uploadDecoded(res.imageRgb.data(), res.imageW, res.imageH);
+                    }
+                }
+                break;
+
+            case NetJobType::DecodeCover:
+                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id &&
+                    !res.imageRgb.empty()) {
+                    m_coverArt.uploadDecoded(res.imageRgb.data(), res.imageW, res.imageH);
                 }
                 break;
 
             case NetJobType::FetchLyrics:
-                if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
+                if (res.cancelled) {
+                    m_lyricsFetchedOnline = false; // allow retry on next toggle/play
+                } else if (res.ok && m_hasTrack && res.track.id == m_currentTrack.id) {
                     m_currentLyrics = std::move(res.lyrics);
                 }
+                break;
+
+            case NetJobType::ScanSdLibrary:
+                if (res.cancelled) {
+                    m_sdScanInitialPending = false;
+                    break;
+                }
+                m_sdTracks = std::move(res.tracks);
+                setCacheSizeLabel(res.cacheBytes);
+                if (m_sdScanInitialPending) {
+                    m_sdScanInitialPending = false;
+                    if (!m_sdTracks.empty()) {
+                        m_queue = m_sdTracks;
+                        m_activeTab = PivotTab::SdCard;
+                        m_selectedIndex = 0;
+                        m_scrollOffset = 0;
+                        m_statusBanner = "Loaded " + std::to_string(m_sdTracks.size()) + " SD tracks";
+                        m_statusTimerFrames = 180;
+                    }
+                }
+                clampSelection();
+                break;
+
+            case NetJobType::FetchCacheSize:
+                if (res.cancelled) break;
+                setCacheSizeLabel(res.cacheBytes);
+                break;
+
+            case NetJobType::ClearCache:
+                m_cacheDirty = true;
+                if (res.cancelled) {
+                    m_statusBanner = "Cache clear stopped after " + std::to_string(res.savedCount) + " files";
+                } else {
+                    m_statusBanner = "Cleared " + std::to_string(res.savedCount) + " cached files from SD";
+                }
+                m_statusTimerFrames = 180;
+                refreshCacheSizeLabel();
                 break;
 
             default:
@@ -383,6 +446,7 @@ void App::startLoginPortal() {
 }
 
 void App::signOutAccount() {
+    m_netWorker.cancelAll();
     m_loginPortal.stop();
     YtmAuth::signOut();
     m_playlists.clear();
@@ -412,6 +476,7 @@ void App::run() {
         bool lidClosed = m_lidClosed;
 
         // Poll non-blocking Wi-Fi login portal and background network worker results
+        processAptSuspend();
         pollLoginPortal();
         pollWorkerResults();
 
@@ -475,12 +540,27 @@ void App::run() {
         rs.queueCount = static_cast<int>(m_queue.size());
         rs.searchQuery = m_searchQuery;
         rs.statusBanner = !workerStatus.empty() ? workerStatus : m_statusBanner;
+        {
+            std::string lower = rs.statusBanner;
+            for (char& c : lower) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            }
+            rs.bannerIsError = lower.find("error") != std::string::npos ||
+                               lower.find("failed") != std::string::npos ||
+                               lower.find("invalid") != std::string::npos ||
+                               lower.find("expired") != std::string::npos ||
+                               lower.find("locked") != std::string::npos ||
+                               lower.find("could not") != std::string::npos ||
+                               lower.find("no wi-fi") != std::string::npos;
+        }
+        rs.sleepTimerActive = m_manualScreenOff;
         rs.cacheSizeLabel = m_cacheSizeLabel;
         rs.busy = m_netWorker.isBusy();
         rs.signedIn = YtmAuth::isSignedIn();
         rs.loginPortalActive = m_loginPortal.isRunning();
         rs.loginPortalUrl = m_loginPortal.url();
         rs.loginPortalPin = m_loginPortal.pin();
+        rs.loginPortalRemainingSec = m_loginPortal.secondsRemaining();
         rs.wifiConnected = m_wifiConnected;
         rs.batteryPercent = m_batteryPercent;
         rs.charging = m_charging;
@@ -531,6 +611,7 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
         }
         if (m_netWorker.isBusy()) {
             m_netWorker.cancelAll();
+            m_lyricsFetchedOnline = false;
             m_statusBanner = "Cancelling...";
             m_statusTimerFrames = 120;
             return;
@@ -622,10 +703,9 @@ void App::handleInput(u32 kDown, u32 kHeld, const touchPosition& touch, bool lid
         if (m_activeTab == PivotTab::Search) {
             triggerSearchKeyboard();
         } else if (m_activeTab == PivotTab::SdCard) {
-            m_sdTracks = SdLibrary::scanLocalTracks();
-            m_statusBanner = "Rescanned SD card (" + std::to_string(m_sdTracks.size()) + " tracks)";
+            enqueueSdScan();
+            m_statusBanner = "Rescanning SD card...";
             m_statusTimerFrames = 150;
-            clampSelection();
         } else if (m_activeTab == PivotTab::Library && !m_inPlaylistDetail) {
             if (!YtmAuth::isSignedIn()) {
                 reloadAccount();
@@ -663,12 +743,13 @@ void App::handleTouch(const touchPosition& touch) {
             tapped = std::max(0, std::min(tabCount - 1, tapped));
             switchTab(static_cast<PivotTab>(tapped));
         } else {
+            // Metro pivot draws all 6 tabs in fixed order, 52px slots from x=8.
             int activeIdx = static_cast<int>(m_activeTab);
-            if (tx > 76.0f) {
-                int offset = 1 + static_cast<int>((tx - 76.0f) / 62.0f);
-                if (offset < 1) offset = 1;
-                if (offset > 4) offset = 4;
-                switchTab(static_cast<PivotTab>((activeIdx + offset) % tabCount));
+            int slot = static_cast<int>((tx - 8.0f) / 52.0f);
+            if (slot < 0) slot = 0;
+            if (slot > tabCount - 1) slot = tabCount - 1;
+            if (slot != activeIdx) {
+                switchTab(static_cast<PivotTab>(slot));
             }
         }
         return;
@@ -696,7 +777,7 @@ void App::handleTouch(const touchPosition& touch) {
     float listStartY = bodyY;
     int maxRows = aero ? theme::AERO_VIS_ROWS : theme::VISIBLE_ROWS;
     if (m_activeTab == PivotTab::Search) {
-        if (ty >= bodyY && ty <= bodyY + 28.0f) {
+        if (ty >= bodyY && ty <= bodyY + 30.0f) {
             triggerSearchKeyboard();
             return;
         }
@@ -749,6 +830,7 @@ void App::handleTouch(const touchPosition& touch) {
 }
 
 void App::switchTab(PivotTab tab) {
+    m_sdScanInitialPending = false;
     m_activeTab = tab;
     m_selectedIndex = 0;
     m_scrollOffset = 0;
@@ -801,11 +883,12 @@ void App::activateSelectedItem() {
             case 9: m_settings.repeat = static_cast<RepeatMode>((static_cast<int>(m_settings.repeat) + 1) % 3); break;
             case 10: m_settings.accentIndex = (m_settings.accentIndex + 1) % 6; break;
             case 11: {
-                int n = SdLibrary::clearCache();
-                m_cacheDirty = true;
-                refreshCacheSizeLabel();
-                m_statusBanner = "Cleared " + std::to_string(n) + " cached files from SD";
-                m_statusTimerFrames = 180;
+                NetJob job;
+                job.type = NetJobType::ClearCache;
+                if (enqueueJob(std::move(job)) != 0) {
+                    m_statusBanner = "Clearing cache...";
+                    m_statusTimerFrames = 150;
+                }
                 return;
             }
             default: break;
@@ -864,6 +947,9 @@ void App::playTrack(Track track) {
     // If online track is not cached yet, buffer asynchronously on background worker
     if (track.localPath.empty() && track.source == TrackSource::YouTubeMusic) {
         if (m_settings.offlineOnly || !m_wifiConnected) {
+            // Supersede any in-flight stream so its completion cannot play.
+            m_activeStreamSeq = 0;
+            m_netWorker.cancelStreamOnly();
             m_statusBanner = "Offline mode: track not cached on SD";
             m_statusTimerFrames = 180;
             return;
@@ -872,10 +958,15 @@ void App::playTrack(Track track) {
         job.type = NetJobType::StreamTrack;
         job.track = track;
         m_activeStreamSeq = m_netWorker.enqueue(std::move(job));
+        if (m_activeStreamSeq == 0) {
+            m_statusBanner = "Could not queue stream (worker busy/off)";
+            m_statusTimerFrames = 180;
+        }
         return;
     }
 
     m_activeStreamSeq = 0;
+    m_netWorker.cancelStreamOnly();
     startPlaybackLocal(track);
 }
 
@@ -889,9 +980,16 @@ void App::startPlaybackLocal(const Track& track) {
     m_statusBanner.clear();
     m_statusTimerFrames = 0;
 
-    // Load local/cached cover art and local .lrc immediately (zero network wait)
-    loadCoverArtLocal(track);
-    m_currentLyrics = SdLibrary::loadLyricsForTrack(track);
+    // Cover decode and lyric IO/parse run on the worker. The main thread
+    // only uploads the finished texture (DecodeCover/FetchCover results).
+    m_coverArt.clear();
+    {
+        NetJob covDecJob;
+        covDecJob.type = NetJobType::DecodeCover;
+        covDecJob.track = track;
+        m_netWorker.enqueue(std::move(covDecJob));
+    }
+    enqueueLyricsIfNeeded();
 
     // Fetch uncached cover art in the background without blocking UI
     if (!m_coverArt.isLoaded() && track.source == TrackSource::YouTubeMusic &&
@@ -900,10 +998,6 @@ void App::startPlaybackLocal(const Track& track) {
         covJob.type = NetJobType::FetchCover;
         covJob.track = track;
         m_netWorker.enqueue(std::move(covJob));
-    }
-
-    if (m_showLyrics) {
-        enqueueLyricsIfNeeded();
     }
 }
 
@@ -966,7 +1060,7 @@ void App::triggerSearchKeyboard() {
         NetJob job;
         job.type = NetJobType::SearchSongs;
         job.query = m_searchQuery;
-        m_netWorker.enqueue(std::move(job));
+        enqueueJob(std::move(job));
     }
 }
 
@@ -978,7 +1072,7 @@ void App::loadHomeFeed() {
     }
     NetJob job;
     job.type = NetJobType::FetchHomeFeed;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::loadLibraryPlaylists() {
@@ -993,7 +1087,7 @@ void App::loadLibraryPlaylists() {
     }
     NetJob job;
     job.type = NetJobType::FetchLibraryPlaylists;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::openPlaylist(int index) {
@@ -1008,7 +1102,7 @@ void App::openPlaylist(int index) {
     job.type = NetJobType::FetchPlaylistTracks;
     job.query = pl.browseId;
     job.title = pl.title;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::downloadSelectedTrack() {
@@ -1028,7 +1122,7 @@ void App::downloadSelectedTrack() {
     NetJob job;
     job.type = NetJobType::DownloadTrack;
     job.track = tr;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::downloadSelectedPlaylist() {
@@ -1046,7 +1140,7 @@ void App::downloadSelectedPlaylist() {
     job.type = NetJobType::DownloadPlaylist;
     job.query = pl.browseId;
     job.title = pl.title;
-    m_netWorker.enqueue(std::move(job));
+    enqueueJob(std::move(job));
 }
 
 void App::reloadAccount() {
@@ -1065,36 +1159,38 @@ void App::reloadAccount() {
     m_statusTimerFrames = 200;
 }
 
-void App::loadCoverArtLocal(const Track& track) {
-    m_coverArt.clear();
-
-    // 1. Local MP3 embedded ID3v2 APIC JPEG art (works 100% offline)
-    if (!track.localPath.empty() && track.format == AudioFormat::Mp3) {
-        if (m_coverArt.loadFromMp3File(track.localPath)) {
-            return;
-        }
-    }
-
-    // 2. Cached JPEG thumbnail on SD card
-    if (!track.id.empty()) {
-        std::string cachedJpg = std::string(SdLibrary::kCacheDir) + "/" +
-                                SdLibrary::sanitizeFilename(track.id) + ".jpg";
-        m_coverArt.loadFromJpegFile(cachedJpg);
-    }
-}
-
 void App::enqueueLyricsIfNeeded() {
     if (!m_hasTrack || !m_currentLyrics.empty() || m_lyricsFetchedOnline) return;
-    if (m_settings.offlineOnly || !m_wifiConnected) return;
-    m_lyricsFetchedOnline = true;
+    // Offline still allows the worker job: it resolves local .lrc files
+    // first and only touches the network for online tracks.
+    if ((m_settings.offlineOnly || !m_wifiConnected) &&
+        m_currentTrack.source == TrackSource::YouTubeMusic && m_currentTrack.localPath.empty()) {
+        return;
+    }
     NetJob job;
     job.type = NetJobType::FetchLyrics;
     job.track = m_currentTrack;
-    m_netWorker.enqueue(std::move(job));
+    if (m_netWorker.enqueue(std::move(job)) != 0) {
+        m_lyricsFetchedOnline = true; // latch only after acceptance
+    }
 }
 
-void App::refreshCacheSizeLabel() {
-    uint64_t bytes = SdLibrary::getCacheSizeBytes();
+uint32_t App::enqueueJob(NetJob job) {
+    uint32_t seq = m_netWorker.enqueue(std::move(job));
+    if (seq == 0) {
+        m_statusBanner = "Busy — try again in a moment";
+        m_statusTimerFrames = 150;
+    }
+    return seq;
+}
+
+uint32_t App::enqueueSdScan() {
+    NetJob job;
+    job.type = NetJobType::ScanSdLibrary;
+    return m_netWorker.enqueue(std::move(job));
+}
+
+void App::setCacheSizeLabel(uint64_t bytes) {
     char buf[24];
     if (bytes >= 1024ULL * 1024ULL) {
         snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
@@ -1105,6 +1201,12 @@ void App::refreshCacheSizeLabel() {
     }
     m_cacheSizeLabel = buf;
     m_cacheDirty = false;
+}
+
+void App::refreshCacheSizeLabel() {
+    NetJob job;
+    job.type = NetJobType::FetchCacheSize;
+    m_netWorker.enqueue(std::move(job));
 }
 
 const std::vector<Track>* App::currentList() const {

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <jansson.h>
+#include <mbedtls/platform_util.h>
 #include <sys/stat.h>
 
 namespace ytm {
@@ -36,6 +37,28 @@ void ensureProxyLock() {
     }
 }
 
+bool detectAudioMagic(const std::string& path, AudioFormat& outFmt);
+
+bool jsonNestingOk(const std::string& body) {
+    int depth = 0;
+    bool inStr = false;
+    bool esc = false;
+    for (char c : body) {
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+        } else if (c == '"') {
+            inStr = true;
+        } else if (c == '{' || c == '[') {
+            if (++depth > kMaxJsonDepth) return false;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) --depth;
+        }
+    }
+    return true;
+}
+
 bool isValidVideoId(const std::string& id) {
     if (id.empty() || id.size() > 16) return false;
     for (unsigned char c : id) {
@@ -52,11 +75,22 @@ std::string extractAuthorityHost(const std::string& url, size_t schemeLen) {
         : url.substr(schemeLen, authEnd - schemeLen);
     if (authority.empty()) return {};
     for (char c : authority) {
-        if (c == '@' || c == '\\' || c == '%' || static_cast<unsigned char>(c) <= 0x20) {
+        if (c == '@' || c == '\\' || c == '%' || c == '[' || c == ']' ||
+            static_cast<unsigned char>(c) <= 0x20) {
             return {};
         }
     }
     size_t colon = authority.find(':');
+    if (colon != std::string::npos) {
+        std::string portStr = authority.substr(colon + 1);
+        if (portStr.empty() || portStr.size() > 5) return {};
+        unsigned port = 0;
+        for (char c : portStr) {
+            if (c < '0' || c > '9') return {};
+            port = port * 10u + static_cast<unsigned>(c - '0');
+        }
+        if (port == 0 || port > 65535u) return {};
+    }
     std::string host = (colon == std::string::npos) ? authority : authority.substr(0, colon);
     for (char& c : host) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
@@ -69,14 +103,36 @@ std::string extractHttpsHost(const std::string& url) {
     return extractAuthorityHost(url, 8);
 }
 
+bool parseIpv4Strict(const std::string& host, unsigned octets[4]) {
+    size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        size_t dot = (part < 3) ? host.find('.', pos) : std::string::npos;
+        std::string piece = (part < 3)
+            ? ((dot == std::string::npos) ? std::string() : host.substr(pos, dot - pos))
+            : host.substr(pos);
+        if (piece.empty() || piece.size() > 3) return false;
+        if (piece.size() > 1 && piece[0] == '0') return false; // reject leading zeros
+        unsigned val = 0;
+        for (char c : piece) {
+            if (c < '0' || c > '9') return false;
+            val = val * 10u + static_cast<unsigned>(c - '0');
+        }
+        if (val > 255u) return false;
+        octets[part] = val;
+        if (part < 3) {
+            if (dot == std::string::npos) return false;
+            pos = dot + 1;
+        }
+    }
+    return true;
+}
+
 bool isPrivateIpv4(const std::string& host) {
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    char extra = 0;
-    if (sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &extra) != 4) return false;
-    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-    if (a == 10) return true;
-    if (a == 192 && b == 168) return true;
-    if (a == 172 && b >= 16 && b <= 31) return true;
+    unsigned o[4] = {0, 0, 0, 0};
+    if (!parseIpv4Strict(host, o)) return false;
+    if (o[0] == 10) return true;
+    if (o[0] == 192 && o[1] == 168) return true;
+    if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true;
     return false;
 }
 
@@ -245,13 +301,17 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
 
                 const std::string baseCache = std::string(SdLibrary::kCacheDir) + "/" +
                                               SdLibrary::sanitizeFilename(videoId);
-                for (const char* ext : {".webm", ".opus"}) {
+                for (const char* ext : {".webm", ".opus", ".mp3", ".wav"}) {
                     std::string cachePath = baseCache + ext;
                     struct stat st {};
                     if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 1024) {
-                        tr.localPath = cachePath;
-                        tr.cached = true;
-                        break;
+                        AudioFormat cachedFmt = AudioFormat::Unknown;
+                        if (detectAudioMagic(cachePath, cachedFmt)) {
+                            tr.localPath = cachePath;
+                            tr.cached = true;
+                            tr.format = cachedFmt;
+                            break;
+                        }
                     }
                 }
 
@@ -309,9 +369,9 @@ void collectMusicItems(json_t* node, std::vector<Track>& out, size_t maxItems,
                 if (tr.artist.empty()) tr.artist = "YouTube Music";
                 if (!tr.title.empty()) {
                     out.push_back(std::move(tr));
+                    return;
                 }
             }
-            return;
         }
 
         const char* key = nullptr;
@@ -459,7 +519,16 @@ void YtmApi::setProxy(const std::string& url, const std::string& token) {
     while (!g_proxyUrl.empty() && g_proxyUrl.back() == '/') {
         g_proxyUrl.pop_back();
     }
+    if (!g_proxyToken.empty()) {
+        mbedtls_platform_zeroize(&g_proxyToken[0], g_proxyToken.size());
+    }
     g_proxyToken = token;
+    for (unsigned char c : g_proxyToken) {
+        if (c <= 0x20 || c == 0x7F) { // control/space in token breaks header safety
+            g_proxyToken.clear();
+            break;
+        }
+    }
     LightLock_Unlock(&g_proxyLock);
 }
 
@@ -472,20 +541,32 @@ bool YtmApi::hasProxy() {
     return ok;
 }
 
-std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* outError) {
+std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* outError,
+                                       std::atomic<bool>* cancelFlag) {
     std::vector<Track> results;
-    if (query.empty()) return results;
+    if (query.empty()) {
+        if (outError) *outError = "Empty search query";
+        return results;
+    }
+    if (cancelFlag && cancelFlag->load()) {
+        if (outError) *outError = "Cancelled";
+        return results;
+    }
 
     std::string payload = "{" + buildWebRemixContext() +
         ",\"query\":" + escapeJsonString(query) +
         ",\"params\":\"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D\"}";
 
-    HttpResponse resp = HttpClient::postJson(kSearchUrl, payload, buildWebRemixHeaders(), 15);
+    HttpResponse resp = HttpClient::postJson(kSearchUrl, payload, buildWebRemixHeaders(), 15, cancelFlag);
     if (!resp.ok()) {
         if (outError) *outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -496,20 +577,29 @@ std::vector<Track> YtmApi::searchSongs(const std::string& query, std::string* ou
     size_t visited = 0;
     collectMusicItems(root, results, 20, 0, visited);
     json_decref(root);
+    if (results.empty() && outError) *outError = "No tracks found";
     return results;
 }
 
-std::vector<Track> YtmApi::fetchHomeFeed(std::string* outError) {
+std::vector<Track> YtmApi::fetchHomeFeed(std::string* outError, std::atomic<bool>* cancelFlag) {
     std::vector<Track> results;
+    if (cancelFlag && cancelFlag->load()) {
+        if (outError) *outError = "Cancelled";
+        return results;
+    }
     const char* browseId = YtmAuth::isSignedIn() ? "FEmusic_home" : "FEmusic_charts";
     std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":\"" + browseId + "\"}";
 
-    HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15);
+    HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15, cancelFlag);
     if (!resp.ok()) {
         if (outError) *outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -520,10 +610,12 @@ std::vector<Track> YtmApi::fetchHomeFeed(std::string* outError) {
     size_t visited = 0;
     collectMusicItems(root, results, 25, 0, visited);
     json_decref(root);
+    if (results.empty() && outError) *outError = "No tracks found";
     return results;
 }
 
-std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
+std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError,
+                                                    std::atomic<bool>* cancelFlag) {
     std::vector<Playlist> results;
     if (!YtmAuth::isSignedIn()) {
         if (outError) *outError = "Not signed in (missing cookies.txt)";
@@ -539,12 +631,20 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
     std::string lastErr;
     for (const char* bid : kBrowseIds) {
         std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":\"" + bid + "\"}";
-        HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15);
+        if (cancelFlag && cancelFlag->load()) {
+            lastErr = "Cancelled";
+            break;
+        }
+        HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15, cancelFlag);
         if (!resp.ok()) {
             lastErr = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
             continue;
         }
 
+        if (!jsonNestingOk(resp.body)) {
+            lastErr = "JSON too deep";
+            continue;
+        }
         json_error_t jerr {};
         json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
         if (!root) {
@@ -568,9 +668,17 @@ std::vector<Playlist> YtmApi::fetchLibraryPlaylists(std::string* outError) {
     return results;
 }
 
-std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std::string* outError) {
+std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std::string* outError,
+                                               std::atomic<bool>* cancelFlag) {
     std::vector<Track> results;
-    if (browseId.empty() || browseId.size() > 128) return results;
+    if (browseId.empty() || browseId.size() > 128) {
+        if (outError) *outError = "Invalid playlist id";
+        return results;
+    }
+    if (cancelFlag && cancelFlag->load()) {
+        if (outError) *outError = "Cancelled";
+        return results;
+    }
 
     std::string bid = browseId;
     if (bid.rfind("PL", 0) == 0 || bid.rfind("LM", 0) == 0) {
@@ -578,12 +686,16 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
     }
 
     std::string payload = "{" + buildWebRemixContext() + ",\"browseId\":" + escapeJsonString(bid) + "}";
-    HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15);
+    HttpResponse resp = HttpClient::postJson(kBrowseUrl, payload, buildWebRemixHeaders(), 15, cancelFlag);
     if (!resp.ok()) {
         if (outError) *outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
         return results;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        if (outError) *outError = "JSON too deep";
+        return results;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -594,6 +706,7 @@ std::vector<Track> YtmApi::fetchPlaylistTracks(const std::string& browseId, std:
     size_t visited = 0;
     collectMusicItems(root, results, 100, 0, visited);
     json_decref(root);
+    if (results.empty() && outError) *outError = "No tracks found";
     return results;
 }
 
@@ -655,17 +768,22 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
                               std::string& outUrl,
                               AudioFormat& outFormat,
                               double& outDurationSec,
-                              std::string& outError) {
+                              std::string& outError,
+                              std::atomic<bool>* cancelFlag = nullptr) {
     std::string payload = "{" + profile.context +
         ",\"videoId\":" + escapeJsonString(videoId) +
         ",\"contentCheckOk\":true,\"racyCheckOk\":true}";
 
-    HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15);
+    HttpResponse resp = HttpClient::postJson(kPlayerUrl, payload, profile.headers, 15, cancelFlag);
     if (!resp.ok()) {
         outError = resp.error.empty() ? ("HTTP " + std::to_string(resp.statusCode)) : resp.error;
         return false;
     }
 
+    if (!jsonNestingOk(resp.body)) {
+        outError = "JSON too deep";
+        return false;
+    }
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root) {
@@ -755,7 +873,7 @@ bool resolveStreamWithProfile(const PlayerClientProfile& profile,
 bool detectAudioMagic(const std::string& path, AudioFormat& outFmt) {
     FILE* fp = fopen(path.c_str(), "rb");
     if (!fp) return false;
-    unsigned char hdr[4]{};
+    unsigned char hdr[12]{};
     size_t n = fread(hdr, 1, sizeof(hdr), fp);
     fclose(fp);
     if (n < 4) return false;
@@ -770,14 +888,17 @@ bool detectAudioMagic(const std::string& path, AudioFormat& outFmt) {
         outFmt = AudioFormat::Opus;
         return true;
     }
-    // MP3 ("ID3" or MPEG frame sync 0xFF 0xE0)
+    // MP3 ("ID3" or MPEG frame sync; reject reserved version/layer values)
+    unsigned mp3Version = (static_cast<unsigned>(hdr[1]) >> 3) & 0x3u;
+    unsigned mp3Layer = (static_cast<unsigned>(hdr[1]) >> 1) & 0x3u;
     if ((hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3') ||
-        (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0)) {
+        (hdr[0] == 0xFF && (hdr[1] & 0xE0) == 0xE0 && mp3Version != 0x1u && mp3Layer != 0x0u)) {
         outFmt = AudioFormat::Mp3;
         return true;
     }
-    // WAV ("RIFF")
-    if (hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F') {
+    // WAV ("RIFF" + "WAVE" so AVI and other RIFF containers are rejected)
+    if (n >= 12 && hdr[0] == 'R' && hdr[1] == 'I' && hdr[2] == 'F' && hdr[3] == 'F' &&
+        hdr[8] == 'W' && hdr[9] == 'A' && hdr[10] == 'V' && hdr[11] == 'E') {
         outFmt = AudioFormat::Wav;
         return true;
     }
@@ -790,7 +911,8 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
                                 std::string& outUrl,
                                 AudioFormat& outFormat,
                                 double& outDurationSec,
-                                std::string* outError) {
+                                std::string* outError,
+                                std::atomic<bool>* cancelFlag) {
     if (!isValidVideoId(videoId)) {
         if (outError) *outError = "Invalid videoId";
         return false;
@@ -798,8 +920,12 @@ bool YtmApi::resolveAudioStream(const std::string& videoId,
 
     std::string summary;
     for (const auto& profile : buildPlayerProfiles()) {
+        if (cancelFlag && cancelFlag->load()) {
+            if (outError) *outError = "Cancelled";
+            return false;
+        }
         std::string err;
-        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err)) {
+        if (resolveStreamWithProfile(profile, videoId, outUrl, outFormat, outDurationSec, err, cancelFlag)) {
             return true;
         }
         if (!summary.empty()) summary += "/";
@@ -835,30 +961,61 @@ bool YtmApi::downloadTrack(Track& track,
     proxyUrl = g_proxyUrl;
     proxyToken = g_proxyToken;
     LightLock_Unlock(&g_proxyLock);
+    struct TokenZeroizer {
+        std::string& s;
+        ~TokenZeroizer() {
+            if (!s.empty()) mbedtls_platform_zeroize(&s[0], s.size());
+        }
+    };
+    TokenZeroizer tokenGuard{proxyToken};
 
     bool allowPlainHttp = false;
     if (isValidProxyUrl(proxyUrl, allowPlainHttp)) {
-        std::string streamUrl = proxyUrl + "/stream/" + track.id;
-        std::string destPath = destDir + "/" + filename + ".webm";
         std::vector<std::string> hdrs;
         if (!proxyToken.empty()) {
             hdrs.push_back("X-Proxy-Token: " + proxyToken);
         }
+        if (cancelFlag && cancelFlag->load()) {
+            if (outError) *outError = "Cancelled";
+            return false;
+        }
+        HttpResponse health = HttpClient::get(proxyUrl + "/health", hdrs, 5, cancelFlag, allowPlainHttp);
+        if (!health.ok()) {
+            if (outError) {
+                *outError = "Proxy health check failed: " +
+                    (health.error.empty() ? ("HTTP " + std::to_string(health.statusCode)) : health.error);
+            }
+            return false;
+        }
+        std::string streamUrl = proxyUrl + "/stream/" + track.id;
+        std::string probePath = destDir + "/" + filename + ".dlprobe";
         std::string dlErr;
-        if (HttpClient::downloadToFile(streamUrl, destPath, HttpClient::kDefaultMaxDownloadBytes,
+        if (HttpClient::downloadToFile(streamUrl, probePath, HttpClient::kDefaultMaxDownloadBytes,
                                        cancelFlag, onProgress, &dlErr, "YTM-3DS/1.1",
                                        hdrs, allowPlainHttp)) {
             AudioFormat detected = AudioFormat::Unknown;
-            if (detectAudioMagic(destPath, detected)) {
-                track.streamUrl = streamUrl;
-                track.format = detected;
-                track.localPath = destPath;
-                track.cached = true;
-                return true;
+            if (!detectAudioMagic(probePath, detected)) {
+                remove(probePath.c_str());
+                if (outError) *outError = "Proxy returned non-audio data";
+                return false;
             }
-            remove(destPath.c_str());
-            if (outError) *outError = "Proxy returned non-audio data";
-            return false;
+            const char* ext = ".webm";
+            if (detected == AudioFormat::Mp3) ext = ".mp3";
+            else if (detected == AudioFormat::Wav) ext = ".wav";
+            std::string destPath = destDir + "/" + filename + ext;
+            if (rename(probePath.c_str(), destPath.c_str()) != 0) {
+                remove(destPath.c_str());
+                if (rename(probePath.c_str(), destPath.c_str()) != 0) {
+                    remove(probePath.c_str());
+                    if (outError) *outError = "Proxy: failed to save audio";
+                    return false;
+                }
+            }
+            track.streamUrl = streamUrl;
+            track.format = detected;
+            track.localPath = destPath;
+            track.cached = true;
+            return true;
         }
         if (outError) *outError = "Proxy: " + (dlErr.empty() ? "download failed" : dlErr);
         return false;
@@ -876,7 +1033,7 @@ bool YtmApi::downloadTrack(Track& track,
         AudioFormat fmt = track.format;
         double dur = track.durationSec;
         std::string resErr;
-        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, resErr)) {
+        if (!resolveStreamWithProfile(profile, track.id, url, fmt, dur, resErr, cancelFlag)) {
             if (!summary.empty()) summary += "/";
             summary += std::string(profile.tag) + ":" + resErr;
             continue;
@@ -894,18 +1051,33 @@ bool YtmApi::downloadTrack(Track& track,
         }
         std::string destPath = destDir + "/" + filename + ext;
 
+        std::string probePath = destPath + ".probe";
         std::string dlErr;
-        if (HttpClient::downloadToFile(url, destPath, HttpClient::kDefaultMaxDownloadBytes,
+        if (HttpClient::downloadToFile(url, probePath, HttpClient::kDefaultMaxDownloadBytes,
                                        cancelFlag, onProgress, &dlErr, profile.userAgent)) {
             AudioFormat detected = AudioFormat::Unknown;
-            if (detectAudioMagic(destPath, detected)) {
-                track.format = detected;
-                track.localPath = destPath;
-                track.cached = true;
-                return true;
+            if (detectAudioMagic(probePath, detected)) {
+                if (rename(probePath.c_str(), destPath.c_str()) != 0) {
+                    remove(destPath.c_str());
+                    if (rename(probePath.c_str(), destPath.c_str()) != 0) {
+                        remove(probePath.c_str());
+                        dlErr = "bad audio";
+                    } else {
+                        track.format = detected;
+                        track.localPath = destPath;
+                        track.cached = true;
+                        return true;
+                    }
+                } else {
+                    track.format = detected;
+                    track.localPath = destPath;
+                    track.cached = true;
+                    return true;
+                }
+            } else {
+                remove(probePath.c_str());
+                dlErr = "bad audio";
             }
-            remove(destPath.c_str());
-            dlErr = "bad audio";
         }
         if (!summary.empty()) summary += "/";
         summary += std::string(profile.tag) + ":" + (dlErr.empty() ? "DL err" : dlErr);
@@ -918,7 +1090,7 @@ bool YtmApi::downloadTrack(Track& track,
     return false;
 }
 
-std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
+std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track, std::atomic<bool>* cancelFlag) {
     auto local = SdLibrary::loadLyricsForTrack(track);
     if (!local.empty()) return local;
 
@@ -929,9 +1101,10 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
         url += "&artist_name=" + HttpClient::urlEncode(track.artist);
     }
 
-    HttpResponse resp = HttpClient::get(url, {"Accept: application/json"}, 10);
+    HttpResponse resp = HttpClient::get(url, {"Accept: application/json"}, 10, cancelFlag);
     if (!resp.ok()) return {};
 
+    if (!jsonNestingOk(resp.body)) return {};
     json_error_t jerr {};
     json_t* root = json_loadb(resp.body.data(), resp.body.size(), 0, &jerr);
     if (!root || !json_is_object(root)) {
@@ -955,14 +1128,28 @@ std::vector<LyricLine> YtmApi::fetchSyncedLyrics(const Track& track) {
     return SdLibrary::parseLrcText(lrc);
 }
 
-std::string YtmApi::fetchThumbnailToCache(const Track& track) {
+namespace {
+
+bool isJpegFile(const std::string& path) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+    unsigned char hdr[3]{};
+    size_t n = fread(hdr, 1, sizeof(hdr), fp);
+    fclose(fp);
+    return n == 3 && hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF;
+}
+
+} // namespace
+
+std::string YtmApi::fetchThumbnailToCache(const Track& track, std::atomic<bool>* cancelFlag) {
     if (!isValidVideoId(track.id)) return {};
     SdLibrary::ensureDirectories();
 
     std::string cachePath = std::string(SdLibrary::kCacheDir) + "/" +
                             SdLibrary::sanitizeFilename(track.id) + ".jpg";
     struct stat st {};
-    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256) {
+    if (stat(cachePath.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 256 &&
+        isJpegFile(cachePath)) {
         return cachePath;
     }
 
@@ -972,8 +1159,20 @@ std::string YtmApi::fetchThumbnailToCache(const Track& track) {
     }
     if (!isAllowedThumbnailUrl(url)) return {};
 
-    if (HttpClient::downloadToFile(url, cachePath, HttpClient::kMaxThumbnailBytes,
-                                   nullptr, nullptr, nullptr)) {
+    std::string probePath = cachePath + ".probe";
+    if (HttpClient::downloadToFile(url, probePath, HttpClient::kMaxThumbnailBytes,
+                                   cancelFlag, nullptr, nullptr)) {
+        if (!isJpegFile(probePath)) {
+            remove(probePath.c_str());
+            return {};
+        }
+        if (rename(probePath.c_str(), cachePath.c_str()) != 0) {
+            remove(cachePath.c_str());
+            if (rename(probePath.c_str(), cachePath.c_str()) != 0) {
+                remove(probePath.c_str());
+                return {};
+            }
+        }
         return cachePath;
     }
     return {};

@@ -6,6 +6,7 @@
 #include "net/worker.hpp"
 #include "ui/renderer.hpp"
 #include <3ds.h>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -48,9 +49,12 @@ private:
     void downloadSelectedTrack();
     void downloadSelectedPlaylist();
     void reloadAccount();
-    void loadCoverArtLocal(const Track& track);
     void enqueueLyricsIfNeeded();
     void refreshCacheSizeLabel();
+    uint32_t enqueueJob(NetJob job);
+    uint32_t enqueueSdScan();
+    void setCacheSizeLabel(uint64_t bytes);
+    void processAptSuspend();
 
     const std::vector<Track>* currentList() const;
     int currentListCount() const;
@@ -116,6 +120,9 @@ private:
     bool m_backlightsOff = false;
     bool m_sleepDisabled = false;
     bool m_prevTouchDown = false;
+    bool m_sdScanInitialPending = false;
+    std::atomic<bool> m_aptSuspendPending{false};
+    std::atomic<bool> m_aptRestorePending{false};
 };
 
 } // namespace ytm

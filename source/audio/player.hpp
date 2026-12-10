@@ -39,12 +39,15 @@ public:
 private:
     static void threadEntry(void* arg);
     void decodeLoop();
-    void stopLocked();
+    void requestStopLocked();
+    void finishStopLocked();
     void updateVisualizer(const int16_t* samples, size_t stereoFrames);
 
-    bool m_initialized = false;
-    bool m_ndspReady = false;
-    bool m_mpg123Ready = false;
+    // Lifecycle flags below are main-thread-only (init/shutdown/playFile/stop
+    // all run on the main thread); the decode thread touches only atomics.
+    std::atomic<bool> m_initialized{false};
+    std::atomic<bool> m_ndspReady{false};
+    std::atomic<bool> m_mpg123Ready{false};
     Thread m_thread = nullptr;
 
     std::atomic<bool> m_running{false};

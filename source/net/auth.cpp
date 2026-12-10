@@ -11,6 +11,7 @@
 #include <mbedtls/sha1.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace ytm {
 
@@ -228,6 +229,10 @@ static bool parseTextToCookies(const std::string& content, std::map<std::string,
     return !cookies.empty();
 }
 
+namespace {
+bool isYouTubeAuthCookie(const std::string& name);
+}
+
 bool YtmAuth::commitCookies(void* cookieMapPtr) {
     auto& cookies = *static_cast<std::map<std::string, std::string>*>(cookieMapPtr);
     if (cookies.empty()) return false;
@@ -242,8 +247,10 @@ bool YtmAuth::commitCookies(void* cookieMapPtr) {
     std::string sapisid = it->second;
     std::string header;
     for (auto& kv : cookies) {
-        if (!header.empty()) header += "; ";
-        header += kv.first + "=" + kv.second;
+        if (isYouTubeAuthCookie(kv.first)) {
+            if (!header.empty()) header += "; ";
+            header += kv.first + "=" + kv.second;
+        }
         zeroizeString(kv.second);
     }
 
@@ -307,8 +314,19 @@ void secureDeleteFile(const char* path) {
                 if (fwrite(zeros, 1, chunk, fp) != chunk) break;
                 rem -= chunk;
             }
-            fflush(fp);
-            fclose(fp);
+            bool flushOk = (fflush(fp) == 0);
+            bool syncOk = flushOk && (fsync(fileno(fp)) == 0);
+            bool closeOk = (fclose(fp) == 0);
+            if (!syncOk || !closeOk) {
+                // Overwrite not verified: truncate so no secret bytes remain
+                // addressable before unlinking.
+                FILE* tfp = fopen(path, "wb");
+                if (tfp) {
+                    fflush(tfp);
+                    fsync(fileno(tfp));
+                    fclose(tfp);
+                }
+            }
         }
     }
     remove(path);
@@ -365,11 +383,13 @@ bool YtmAuth::saveAndLoadRaw(const std::string& rawInput, std::string* outError)
         if (outError) *outError = "Could not write cookies.txt to SD card";
         return false;
     }
+    size_t expectedBytes = normalized.size();
     size_t wrote = fwrite(normalized.data(), 1, normalized.size(), fp);
-    fclose(fp);
+    bool flushOk = (fflush(fp) == 0 && fsync(fileno(fp)) == 0);
+    bool closeOk = (fclose(fp) == 0);
     zeroizeString(normalized);
 
-    if (wrote == 0) {
+    if (wrote != expectedBytes || !flushOk || !closeOk) {
         secureDeleteFile(tmpPath.c_str());
         for (auto& kv : cookies) zeroizeString(kv.second);
         if (outError) *outError = "Failed writing cookies.txt to SD card";

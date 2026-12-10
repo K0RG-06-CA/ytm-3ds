@@ -9,8 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
 #include <mbedtls/platform_util.h>
-#include <mbedtls/sha256.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -32,36 +33,44 @@ void zeroizeStr(std::string& s) {
 }
 
 bool constantTimeEq(const std::string& a, const std::string& b) {
-    if (a.size() != b.size() || a.empty()) return false;
-    unsigned char diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    if (a.empty() && b.empty()) return false;
+    unsigned char diff = (a.size() != b.size()) ? 1 : 0;
+    size_t n = a.size() > b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0;
+        unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(ca ^ cb);
     }
     return diff == 0;
 }
 
 std::string generatePin6() {
-    struct {
-        u64 wallMs;
-        u64 tick;
-        u32 keys;
-        u32 r1;
-        u32 r2;
-    } seed {
-        osGetTime(),
-        svcGetSystemTick(),
-        hidKeysHeld(),
-        static_cast<u32>(rand()),
-        static_cast<u32>(rand())
-    };
-    unsigned char hash[32]{};
-    mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(&seed), sizeof(seed), hash, 0);
-    uint32_t val = (static_cast<uint32_t>(hash[0]) << 24) |
-                   (static_cast<uint32_t>(hash[1]) << 16) |
-                   (static_cast<uint32_t>(hash[2]) << 8) |
-                   static_cast<uint32_t>(hash[3]);
-    mbedtls_platform_zeroize(hash, sizeof(hash));
-    uint32_t pin = val % 1000000u;
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context ctr;
+    mbedtls_entropy_init(&entropy);
+    mbedtls_ctr_drbg_init(&ctr);
+    static const unsigned char kPers[] = "ytm3ds-wifi-pin";
+    uint32_t pin = 0;
+    bool ok = false;
+    if (mbedtls_ctr_drbg_seed(&ctr, mbedtls_entropy_func, &entropy, kPers, sizeof(kPers) - 1) == 0) {
+        // Rejection sampling: 4294000000 is the largest multiple of 10^6 below 2^32.
+        for (int tries = 0; tries < 16 && !ok; ++tries) {
+            unsigned char rb[4]{};
+            if (mbedtls_ctr_drbg_random(&ctr, rb, sizeof(rb)) != 0) break;
+            uint32_t val = (static_cast<uint32_t>(rb[0]) << 24) |
+                           (static_cast<uint32_t>(rb[1]) << 16) |
+                           (static_cast<uint32_t>(rb[2]) << 8) |
+                           static_cast<uint32_t>(rb[3]);
+            mbedtls_platform_zeroize(rb, sizeof(rb));
+            if (val < 4294000000u) {
+                pin = val % 1000000u;
+                ok = true;
+            }
+        }
+    }
+    mbedtls_ctr_drbg_free(&ctr);
+    mbedtls_entropy_free(&entropy);
+    if (!ok) return {};
     char buf[8]{};
     snprintf(buf, sizeof(buf), "%06u", static_cast<unsigned>(pin));
     return std::string(buf);
@@ -256,8 +265,8 @@ std::string buildLoginPage(const std::string& errorMsg,
         "<label for='proxy_url'>Proxy URL (e.g. http://192.168.1.50:8787 or https://...)</label>"
         "<input id='proxy_url' name='proxy_url' type='text' maxlength='256' value='" + htmlEscape(proxyUrl) + "' placeholder='http://192.168.1.50:8787'>"
         "<label for='proxy_token'>Proxy Token (X-Proxy-Token)</label>"
-        "<input id='proxy_token' name='proxy_token' type='password' maxlength='256' value='" + htmlEscape(proxyToken) + "' placeholder='your-proxy-token'>"
-        "<div class='tip'>Run <code>python3 proxy/ytm_proxy.py</code> on your PC/Pi/VPS. Leave blank to keep existing proxy.</div>"
+        "<input id='proxy_token' name='proxy_token' type='password' maxlength='256' value='' placeholder='your-proxy-token'>"
+        "<div class='tip'>Run <code>python3 proxy/ytm_proxy.py</code> on your PC/Pi/VPS. Leave the token blank to keep the saved token.</div>"
         "<h2>2. YouTube Music Cookies (optional if already signed in)</h2>"
         "<label for='file'>Load cookies.txt file</label>"
         "<input id='file' type='file' accept='.txt,text/plain'>"
@@ -286,12 +295,32 @@ std::string buildSuccessPage(const std::string& detail) {
 
 bool isHostAllowed(const std::string& hdrs, const std::string& expectedHost) {
     size_t p = 0;
+    int hostCount = 0;
+    std::string seenHost;
     while (p < hdrs.size()) {
         size_t nl = hdrs.find("\r\n", p);
         std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
         if (line.size() > 5 && strncasecmp(line.c_str(), "Host:", 5) == 0) {
-            std::string host = trimAscii(line.substr(5));
-            return host == expectedHost;
+            ++hostCount;
+            seenHost = trimAscii(line.substr(5));
+        }
+        if (nl == std::string::npos) break;
+        p = nl + 2;
+    }
+    return hostCount == 1 && seenHost == expectedHost;
+}
+
+bool hasTransferEncoding(const std::string& hdrs) {
+    size_t p = 0;
+    while (p < hdrs.size()) {
+        size_t nl = hdrs.find("\r\n", p);
+        std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+        size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            std::string name = trimAscii(line.substr(0, colon));
+            if (name.size() == 17 && strncasecmp(name.c_str(), "Transfer-Encoding", 17) == 0) {
+                return true;
+            }
         }
         if (nl == std::string::npos) break;
         p = nl + 2;
@@ -305,10 +334,19 @@ LoginPortal::~LoginPortal() {
     stop();
 }
 
+double LoginPortal::secondsRemaining() const {
+    if (m_listenFd < 0 || m_expiresAtMs == 0) return 0.0;
+    double ms = static_cast<double>(m_expiresAtMs) - static_cast<double>(osGetTime());
+    return ms > 0.0 ? ms / 1000.0 : 0.0;
+}
+
 bool LoginPortal::start(uint16_t port,
                         const std::string& currentProxyUrl,
                         const std::string& currentProxyToken) {
     stop();
+
+    std::string pin = generatePin6();
+    if (pin.empty()) return false; // fail closed: no weak PIN, no portal
 
     u32 ip = static_cast<u32>(gethostid());
     if (ip == 0) return false;
@@ -346,7 +384,7 @@ bool LoginPortal::start(uint16_t port,
     m_expiresAtMs = osGetTime() + kPortalTtlMs;
     m_expectedHost = std::string(ipBuf) + ":" + std::to_string(port);
     m_url = "http://" + m_expectedHost;
-    m_pin = generatePin6();
+    m_pin = std::move(pin);
     m_initialProxyUrl = currentProxyUrl;
     m_initialProxyToken = currentProxyToken;
     m_submittedProxyUrl.clear();
@@ -366,6 +404,10 @@ void LoginPortal::stop() {
     m_url.clear();
     zeroizeStr(m_pin);
     zeroizeStr(m_initialProxyToken);
+    zeroizeStr(m_initialProxyUrl);
+    zeroizeStr(m_submittedProxyToken);
+    zeroizeStr(m_submittedProxyUrl);
+    m_hasSubmittedProxy = false;
 }
 
 LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
@@ -389,6 +431,13 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
         int flags = fcntl(clientFd, F_GETFL, 0);
         if (flags >= 0) {
             fcntl(clientFd, F_SETFL, flags | O_NONBLOCK);
+        }
+
+        if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+            gracefulClose(clientFd);
+            stop();
+            if (outMessage) *outMessage = "Wi-Fi Portal expired (3 min timeout)";
+            return LoginPortalEvent::Error;
         }
 
         std::string msg;
@@ -421,8 +470,21 @@ LoginPortalEvent LoginPortal::poll(std::string* outMessage) {
 bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSignedIn, bool& outProxySaved) {
     std::string req;
     req.reserve(4096);
+    struct ReqZeroizer {
+        std::string& s;
+        ~ReqZeroizer() { zeroizeStr(s); }
+    };
+    ReqZeroizer reqGuard{req};
     char buf[2048];
+    struct BufZeroizer {
+        char* p;
+        size_t n;
+        ~BufZeroizer() { mbedtls_platform_zeroize(p, n); }
+    };
+    BufZeroizer bufGuard{buf, sizeof(buf)};
     size_t contentLength = 0;
+    int clCount = 0;
+    bool clInvalid = false;
     size_t headerEnd = std::string::npos;
     u64 deadline = osGetTime() + 3000;
 
@@ -458,10 +520,26 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                 while (p < hdrs.size()) {
                     size_t nl = hdrs.find("\r\n", p);
                     std::string line = (nl == std::string::npos) ? hdrs.substr(p) : hdrs.substr(p, nl - p);
+                    if (!line.empty() && (line[0] == ' ' || line[0] == '\t')) {
+                        clInvalid = true; // folded header line: reject framing tricks
+                    }
                     if (line.size() > 15 && strncasecmp(line.c_str(), "Content-Length:", 15) == 0) {
-                        long cl = std::strtol(line.c_str() + 15, nullptr, 10);
-                        if (cl > 0 && static_cast<size_t>(cl) <= kMaxHttpReqBytes) {
+                        ++clCount;
+                        const char* p = line.c_str() + 15;
+                        while (*p == ' ' || *p == '\t') ++p;
+                        errno = 0;
+                        char* endp = nullptr;
+                        long cl = std::strtol(p, &endp, 10);
+                        bool valid = (errno == 0 && endp != p && cl >= 0 &&
+                                      static_cast<size_t>(cl) <= kMaxHttpReqBytes);
+                        if (valid) {
+                            while (*endp == ' ' || *endp == '\t') ++endp;
+                            valid = (*endp == '\0');
+                        }
+                        if (valid && clCount == 1) {
                             contentLength = static_cast<size_t>(cl);
+                        } else {
+                            clInvalid = true;
                         }
                     }
                     if (nl == std::string::npos) break;
@@ -480,6 +558,14 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     }
 
     std::string hdrs = req.substr(0, headerEnd);
+    if (clCount > 1 || clInvalid) {
+        sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Bad Content-Length</body></html>");
+        return false;
+    }
+    if (hasTransferEncoding(hdrs)) {
+        sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Bad request</body></html>");
+        return false;
+    }
     // Q5: Reject DNS rebinding / mismatched Host headers
     if (!isHostAllowed(hdrs, m_expectedHost)) {
         sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Invalid Host header</body></html>");
@@ -489,24 +575,43 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
     size_t firstLineEnd = hdrs.find("\r\n");
     std::string reqLine = (firstLineEnd == std::string::npos) ? hdrs : hdrs.substr(0, firstLineEnd);
 
+    if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+        sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Portal expired</body></html>");
+        outMsg = "Wi-Fi Portal expired (3 min timeout)";
+        return false;
+    }
+
     if (reqLine.rfind("GET /favicon.ico ", 0) == 0) {
         sendNoContent(clientFd);
         return true;
     }
 
     if (reqLine.rfind("GET / ", 0) == 0) {
-        sendHttpResponse(clientFd, 200, "OK", buildLoginPage("", m_initialProxyUrl, m_initialProxyToken));
+        // Unauthenticated GET reveals nothing saved: no proxy URL, no token state.
+        sendHttpResponse(clientFd, 200, "OK", buildLoginPage("", "", ""));
         return true;
     }
 
     if (reqLine.rfind("POST /login ", 0) == 0) {
-        std::string body = req.substr(headerEnd + 4);
+        if (clCount != 1 || req.size() < headerEnd + 4 + contentLength) {
+            sendHttpResponse(clientFd, 400, "Bad Request", "<html><body>Incomplete body</body></html>");
+            return false;
+        }
+        if (m_expiresAtMs > 0 && osGetTime() >= m_expiresAtMs) {
+            sendHttpResponse(clientFd, 403, "Forbidden", "<html><body>Portal expired</body></html>");
+            outMsg = "Wi-Fi Portal expired (3 min timeout)";
+            return false;
+        }
+        std::string body = req.substr(headerEnd + 4, contentLength);
         std::string submittedPin = trimAscii(extractFormField(body, "pin"));
         std::string cookiesText = trimAscii(extractFormField(body, "cookies"));
         std::string proxyUrl = trimAscii(extractFormField(body, "proxy_url"));
         std::string proxyToken = trimAscii(extractFormField(body, "proxy_token"));
+        zeroizeStr(body);
 
-        if (!constantTimeEq(submittedPin, m_pin)) {
+        bool pinOk = constantTimeEq(submittedPin, m_pin);
+        zeroizeStr(submittedPin);
+        if (!pinOk) {
             ++m_failedAttempts;
             int left = kMaxPinAttempts - m_failedAttempts;
             std::string err = (left > 0)
@@ -514,6 +619,8 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                 : "Too many failed PIN attempts. Portal closed.";
             sendHttpResponse(clientFd, 403, "Forbidden", buildLoginPage(err, proxyUrl, proxyToken));
             outMsg = "Portal: wrong PIN";
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
             return false;
         }
 
@@ -521,23 +628,43 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
         while (!proxyUrl.empty() && proxyUrl.back() == '/') {
             proxyUrl.pop_back();
         }
+        auto hasControlOrSpace = [](const std::string& s) {
+            for (unsigned char c : s) {
+                if (c <= 0x20 || c == 0x7F) return true;
+            }
+            return false;
+        };
+        bool proxyShapeOk = !hasControlOrSpace(proxyUrl) && !hasControlOrSpace(proxyToken) &&
+            (proxyUrl.empty() || proxyUrl.rfind("http://", 0) == 0 || proxyUrl.rfind("https://", 0) == 0);
+        if (!proxyShapeOk) {
+            sendHttpResponse(clientFd, 400, "Bad Request",
+                             buildLoginPage("Invalid proxy URL or token.", proxyUrl, ""));
+            outMsg = "Portal: invalid proxy input";
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
+            return false;
+        }
         bool hasProxy = !proxyUrl.empty() && proxyUrl.size() <= 256 && proxyToken.size() <= 256;
         if (hasProxy) {
             m_submittedProxyUrl = proxyUrl;
-            m_submittedProxyToken = proxyToken;
+            m_submittedProxyToken = proxyToken.empty() ? m_initialProxyToken : proxyToken;
             m_hasSubmittedProxy = true;
         }
 
         if (!cookiesText.empty()) {
             SdLibrary::ensureDirectories();
             std::string err;
-            if (YtmAuth::saveAndLoadRaw(cookiesText, &err)) {
+            bool savedOk = YtmAuth::saveAndLoadRaw(cookiesText, &err);
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
+            if (savedOk) {
                 sendHttpResponse(clientFd, 200, "OK",
                                  buildSuccessPage(hasProxy
                                      ? "YouTube Music account and Stream Proxy saved on your 3DS / 2DS."
                                      : "YouTube Music account saved on your 3DS / 2DS."));
                 outMsg = hasProxy ? "Signed in + Proxy saved!" : "Signed in via Wi-Fi portal!";
                 outSignedIn = true;
+                zeroizeStr(proxyToken);
                 return true;
             } else {
                 sendHttpResponse(clientFd, 400, "Bad Request",
@@ -552,12 +679,16 @@ bool LoginPortal::handleClient(int clientFd, std::string& outMsg, bool& outSigne
                              buildSuccessPage("Stream Proxy URL and Token saved on your 3DS / 2DS."));
             outMsg = "Stream Proxy saved!";
             outProxySaved = true;
+            zeroizeStr(cookiesText);
+            zeroizeStr(proxyToken);
             return true;
         }
 
         sendHttpResponse(clientFd, 400, "Bad Request",
                          buildLoginPage("Enter a Proxy URL or YouTube Music cookies.", proxyUrl, proxyToken));
         outMsg = "Portal: nothing submitted";
+        zeroizeStr(cookiesText);
+        zeroizeStr(proxyToken);
         return false;
     }
 

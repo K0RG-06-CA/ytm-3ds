@@ -106,6 +106,90 @@ bool decodeJpegToRawRgb(jpeg_decompress_struct& cinfo,
     return true;
 }
 
+// Raw decode helpers: malloc'd RGB24 out (caller frees). No GPU work.
+bool decodeJpegFileRaw(const std::string& path, uint8_t** outRgb, int& outW, int& outH) {
+    *outRgb = nullptr;
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 16 || static_cast<size_t>(st.st_size) > kMaxJpegBytes) {
+        return false;
+    }
+
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) return false;
+
+    jpeg_decompress_struct cinfo{};
+    JpegErrMgr jerr{};
+    uint8_t* volatile rgbBuf = nullptr;
+    int w = 0, h = 0;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+
+    if (setjmp(jerr.setjmpBuf)) {
+        jpeg_destroy_decompress(&cinfo);
+        fclose(fp);
+        free(rgbBuf);
+        return false;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_stdio_src(&cinfo, fp);
+
+    uint8_t* raw = nullptr;
+    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
+    rgbBuf = raw;
+
+    jpeg_destroy_decompress(&cinfo);
+    fclose(fp);
+
+    if (!ok || !rgbBuf) {
+        free(rgbBuf);
+        return false;
+    }
+    *outRgb = rgbBuf;
+    outW = w;
+    outH = h;
+    return true;
+}
+
+bool decodeJpegMemoryRaw(const uint8_t* data, size_t size, uint8_t** outRgb, int& outW, int& outH) {
+    *outRgb = nullptr;
+    if (!data || size < 16 || size > kMaxJpegBytes) return false;
+
+    jpeg_decompress_struct cinfo{};
+    JpegErrMgr jerr{};
+    uint8_t* volatile rgbBuf = nullptr;
+    int w = 0, h = 0;
+
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+
+    if (setjmp(jerr.setjmpBuf)) {
+        jpeg_destroy_decompress(&cinfo);
+        free(rgbBuf);
+        return false;
+    }
+
+    jpeg_create_decompress(&cinfo);
+    jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(size));
+
+    uint8_t* raw = nullptr;
+    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
+    rgbBuf = raw;
+
+    jpeg_destroy_decompress(&cinfo);
+
+    if (!ok || !rgbBuf) {
+        free(rgbBuf);
+        return false;
+    }
+    *outRgb = rgbBuf;
+    outW = w;
+    outH = h;
+    return true;
+}
+
 } // namespace
 
 CoverArt::~CoverArt() {
@@ -174,74 +258,75 @@ bool CoverArt::uploadRgb24(const uint8_t* rgb, int srcW, int srcH) {
 }
 
 bool CoverArt::loadFromJpegFile(const std::string& path) {
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_size < 16 || static_cast<size_t>(st.st_size) > kMaxJpegBytes) {
-        return false;
-    }
-
-    FILE* fp = fopen(path.c_str(), "rb");
-    if (!fp) return false;
-
-    jpeg_decompress_struct cinfo{};
-    JpegErrMgr jerr{};
-    uint8_t* volatile rgbBuf = nullptr;
+    uint8_t* rgbBuf = nullptr;
     int w = 0, h = 0;
-
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-
-    if (setjmp(jerr.setjmpBuf)) {
-        jpeg_destroy_decompress(&cinfo);
-        fclose(fp);
-        free(rgbBuf);
-        return false;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_stdio_src(&cinfo, fp);
-
-    uint8_t* raw = nullptr;
-    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
-    rgbBuf = raw;
-
-    jpeg_destroy_decompress(&cinfo);
-    fclose(fp);
-
-    bool uploaded = ok && rgbBuf && uploadRgb24(rgbBuf, w, h);
+    if (!decodeJpegFileRaw(path, &rgbBuf, w, h)) return false;
+    bool uploaded = uploadRgb24(rgbBuf, w, h);
     free(rgbBuf);
     return uploaded;
 }
 
 bool CoverArt::loadFromJpegMemory(const uint8_t* data, size_t size) {
-    if (!data || size < 16 || size > kMaxJpegBytes) return false;
-
-    jpeg_decompress_struct cinfo{};
-    JpegErrMgr jerr{};
-    uint8_t* volatile rgbBuf = nullptr;
+    uint8_t* rgbBuf = nullptr;
     int w = 0, h = 0;
-
-    cinfo.err = jpeg_std_error(&jerr.pub);
-    jerr.pub.error_exit = jpegErrorExit;
-
-    if (setjmp(jerr.setjmpBuf)) {
-        jpeg_destroy_decompress(&cinfo);
-        free(rgbBuf);
-        return false;
-    }
-
-    jpeg_create_decompress(&cinfo);
-    jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(size));
-
-    uint8_t* raw = nullptr;
-    bool ok = decodeJpegToRawRgb(cinfo, &raw, w, h);
-    rgbBuf = raw;
-
-    jpeg_destroy_decompress(&cinfo);
-
-    bool uploaded = ok && rgbBuf && uploadRgb24(rgbBuf, w, h);
+    if (!decodeJpegMemoryRaw(data, size, &rgbBuf, w, h)) return false;
+    bool uploaded = uploadRgb24(rgbBuf, w, h);
     free(rgbBuf);
     return uploaded;
+}
+
+bool CoverArt::uploadDecoded(const uint8_t* rgb, int w, int h) {
+    return uploadRgb24(rgb, w, h);
+}
+
+bool CoverArt::decodeJpegFileToRgb(const std::string& path, std::vector<uint8_t>& outRgb,
+                                   int& outW, int& outH) {
+    outRgb.clear();
+    uint8_t* rgbBuf = nullptr;
+    int w = 0, h = 0;
+    if (!decodeJpegFileRaw(path, &rgbBuf, w, h)) return false;
+    outRgb.assign(rgbBuf, rgbBuf + static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+    free(rgbBuf);
+    outW = w;
+    outH = h;
+    return true;
+}
+
+bool CoverArt::decodeMp3CoverToRgb(const std::string& path, std::vector<uint8_t>& outRgb,
+                                   int& outW, int& outH) {
+    outRgb.clear();
+    mpg123_handle* mh = mpg123_new(nullptr, nullptr);
+    if (!mh) return false;
+
+    mpg123_param(mh, MPG123_ADD_FLAGS, MPG123_PICTURE, 0.0);
+    bool decoded = false;
+
+    if (mpg123_open(mh, path.c_str()) == MPG123_OK) {
+        mpg123_id3v1* v1 = nullptr;
+        mpg123_id3v2* v2 = nullptr;
+        if (mpg123_id3(mh, &v1, &v2) == MPG123_OK && v2 && v2->picture && v2->pictures > 0) {
+            for (size_t i = 0; i < v2->pictures && !decoded; ++i) {
+                const auto& pic = v2->picture[i];
+                if (pic.data && pic.size > 32 && pic.size <= kMaxJpegBytes) {
+                    if (pic.data[0] == 0xFF && pic.data[1] == 0xD8 && pic.data[2] == 0xFF) {
+                        uint8_t* rgbBuf = nullptr;
+                        int w = 0, h = 0;
+                        if (decodeJpegMemoryRaw(pic.data, pic.size, &rgbBuf, w, h)) {
+                            outRgb.assign(rgbBuf, rgbBuf + static_cast<size_t>(w) * static_cast<size_t>(h) * 3);
+                            free(rgbBuf);
+                            outW = w;
+                            outH = h;
+                            decoded = true;
+                        }
+                    }
+                }
+            }
+        }
+        mpg123_close(mh);
+    }
+
+    mpg123_delete(mh);
+    return decoded;
 }
 
 bool CoverArt::loadFromMp3File(const std::string& mp3Path) {

@@ -8,6 +8,7 @@
 #include <curl/curl.h>
 #include <limits>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace ytm {
 
@@ -136,6 +137,11 @@ bool applySecurityAndCommonOptions(CURL* curl, long timeoutSec, bool allowRedire
     return true;
 }
 
+int cancelXferCallback(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    auto* flag = static_cast<std::atomic<bool>*>(clientp);
+    return (flag && flag->load()) ? 1 : 0;
+}
+
 bool appendSafeHeaders(struct curl_slist*& list, const std::vector<std::string>& headers, std::string& err) {
     for (const auto& h : headers) {
         if (!isSafeHeader(h)) {
@@ -178,7 +184,9 @@ void HttpClient::shutdown() {
 
 HttpResponse HttpClient::get(const std::string& url,
                              const std::vector<std::string>& headers,
-                             long timeoutSec) {
+                             long timeoutSec,
+                             std::atomic<bool>* cancelFlag,
+                             bool allowPlainHttp) {
     HttpResponse resp;
     if (!g_initialized.load()) {
         resp.error = "HttpClient not initialized";
@@ -202,7 +210,7 @@ HttpResponse HttpClient::get(const std::string& url,
 
     curl_easy_reset(curl);
     // Disable redirects on API calls to prevent cross-origin header leakage
-    if (!applySecurityAndCommonOptions(curl, timeoutSec, false, true, &resp.error)) {
+    if (!applySecurityAndCommonOptions(curl, timeoutSec, false, true, &resp.error, allowPlainHttp)) {
         LightLock_Unlock(&g_curlLock);
         return resp;
     }
@@ -214,11 +222,22 @@ HttpResponse HttpClient::get(const std::string& url,
         return resp;
     }
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
-    if (headerList) {
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
+    bool setupOk = curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body) == CURLE_OK;
+    if (setupOk && cancelFlag) {
+        setupOk = curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelXferCallback) == CURLE_OK &&
+                  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelFlag) == CURLE_OK &&
+                  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) == CURLE_OK;
+    }
+    if (setupOk && headerList) {
+        setupOk = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList) == CURLE_OK;
+    }
+    if (!setupOk) {
+        resp.error = "Failed to configure HTTP request";
+        if (headerList) curl_slist_free_all(headerList);
+        LightLock_Unlock(&g_curlLock);
+        return resp;
     }
 
     CURLcode res = curl_easy_perform(curl);
@@ -236,7 +255,8 @@ HttpResponse HttpClient::get(const std::string& url,
 HttpResponse HttpClient::postJson(const std::string& url,
                                   const std::string& jsonBody,
                                   const std::vector<std::string>& headers,
-                                  long timeoutSec) {
+                                  long timeoutSec,
+                                  std::atomic<bool>* cancelFlag) {
     HttpResponse resp;
     if (!g_initialized.load()) {
         resp.error = "HttpClient not initialized";
@@ -273,13 +293,24 @@ HttpResponse HttpClient::postJson(const std::string& url,
         return resp;
     }
 
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonBody.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(jsonBody.size()));
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
+    bool setupOk = curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_POST, 1L) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonBody.c_str()) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(jsonBody.size())) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToStringCallback) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body) == CURLE_OK;
+    if (setupOk && cancelFlag) {
+        setupOk = curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelXferCallback) == CURLE_OK &&
+                  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancelFlag) == CURLE_OK &&
+                  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) == CURLE_OK;
+    }
+    if (!setupOk) {
+        resp.error = "Failed to configure HTTP request";
+        curl_slist_free_all(headerList);
+        LightLock_Unlock(&g_curlLock);
+        return resp;
+    }
 
     CURLcode res = curl_easy_perform(curl);
     if (res != CURLE_OK) {
@@ -343,11 +374,25 @@ bool HttpClient::downloadToFile(const std::string& url,
             if (outError) *outError = hdrErr;
             return false;
         }
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
+        if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList) != CURLE_OK) {
+            curl_slist_free_all(headerList);
+            fclose(fp);
+            remove(tmpPath.c_str());
+            curl_easy_cleanup(curl);
+            if (outError) *outError = "Failed to configure HTTP request";
+            return false;
+        }
     }
 
     if (userAgent && userAgent[0] != '\0') {
-        curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent);
+        if (curl_easy_setopt(curl, CURLOPT_USERAGENT, userAgent) != CURLE_OK) {
+            if (headerList) curl_slist_free_all(headerList);
+            fclose(fp);
+            remove(tmpPath.c_str());
+            curl_easy_cleanup(curl);
+            if (outError) *outError = "Failed to configure HTTP request";
+            return false;
+        }
     }
 
     FileDownloadCtx ctx;
@@ -356,19 +401,27 @@ bool HttpClient::downloadToFile(const std::string& url,
     ctx.cancelFlag = cancelFlag;
     ctx.onProgress = std::move(onProgress);
 
-    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(ctx.maxBytes));
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFileCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progressCallback);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    bool setupOk = curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(ctx.maxBytes)) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_URL, url.c_str()) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeToFileCallback) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progressCallback) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &ctx) == CURLE_OK &&
+                   curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L) == CURLE_OK;
+    if (!setupOk) {
+        fclose(fp);
+        remove(tmpPath.c_str());
+        if (headerList) curl_slist_free_all(headerList);
+        curl_easy_cleanup(curl);
+        if (outError) *outError = "Failed to configure HTTP request";
+        return false;
+    }
 
     CURLcode res = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 
-    bool flushOk = (fflush(fp) == 0 && ferror(fp) == 0);
+    bool flushOk = (fflush(fp) == 0 && fsync(fileno(fp)) == 0 && ferror(fp) == 0);
     bool closeOk = (fclose(fp) == 0);
     if (headerList) curl_slist_free_all(headerList);
     curl_easy_cleanup(curl);
@@ -391,8 +444,12 @@ bool HttpClient::downloadToFile(const std::string& url,
     struct stat st {};
     bool hadExisting = (stat(destPath.c_str(), &st) == 0);
     if (hadExisting && rename(destPath.c_str(), bakPath.c_str()) != 0) {
-        remove(destPath.c_str());
-        hadExisting = false;
+        remove(bakPath.c_str()); // clear any stale partial backup, keep dest intact
+        if (rename(destPath.c_str(), bakPath.c_str()) != 0) {
+            remove(tmpPath.c_str());
+            if (outError) *outError = "Failed to finalize downloaded file";
+            return false;
+        }
     }
     if (rename(tmpPath.c_str(), destPath.c_str()) != 0) {
         remove(tmpPath.c_str());

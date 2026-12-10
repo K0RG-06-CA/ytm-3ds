@@ -25,12 +25,15 @@ public:
 
     static HttpResponse get(const std::string& url,
                             const std::vector<std::string>& headers = {},
-                            long timeoutSec = 15);
+                            long timeoutSec = 15,
+                            std::atomic<bool>* cancelFlag = nullptr,
+                            bool allowPlainHttp = false);
 
     static HttpResponse postJson(const std::string& url,
                                  const std::string& jsonBody,
                                  const std::vector<std::string>& headers = {},
-                                 long timeoutSec = 15);
+                                 long timeoutSec = 15,
+                                 std::atomic<bool>* cancelFlag = nullptr);
 
     static bool downloadToFile(const std::string& url,
                                const std::string& destPath,
